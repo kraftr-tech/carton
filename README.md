@@ -12,6 +12,33 @@ Carton replaces ad-hoc workstation skill syncing with declarative Kubernetes gov
    - **`SkillBinding`**: Modeled on Kubernetes `RoleBinding` (`1 skillRef.{name, version}` -> `N catalogRefs[]`, evaluated as an idempotent union). `skillRef.name` is immutable while `skillRef.version` is mutable, enabling RBAC-separated version pinning and native `--field-selector` exposure audits via CRD `selectableFields`.
 2. **`carton-server`**: A common compiled Go MCP server image shared across all `SkillCatalog` Deployments. Bound `Skill` OCI images are mounted read-only via Kubernetes native OCI Image Volumes (`volumes[].image`, KEP-4639). The server validates and indexes mounted directories once at startup, quarantines malformed or name-colliding skills (failing `/readyz` on any quarantine so `maxUnavailable: 0` rollouts halt before replacing healthy pods), and serves stateless MCP Streamable HTTP (`POST /mcp`).
 
+## Subdirectories & System Boundaries
+
+- **api**: [./api/README.md](./api/README.md) — `mcp.kraftr.tech/v1alpha1` Kubernetes CRD API types (`Skill`, `SkillBinding`, `SkillCatalog`), scheme registration (`GroupVersion`, `SchemeBuilder`, `AddToScheme`), kubebuilder/CEL validation invariants, and generated `DeepCopy` methods ([./api/v1alpha1/README.md](./api/v1alpha1/README.md)).
+- **cmd**: [./cmd/README.md](./cmd/README.md) — Executable `package main` entrypoints for `carton-operator` ([./cmd/operator/README.md](./cmd/operator/README.md)) and `carton-server` ([./cmd/server/README.md](./cmd/server/README.md)).
+- **examples**: [./examples/README.md](./examples/README.md) — Sample SEP-2640 skill definitions (`hello-carton`) and bundled script package ([./examples/skills/README.md](./examples/skills/README.md)).
+- **internal**: [./internal/README.md](./internal/README.md) — Private Go packages implementing Kubernetes reconcilers and deterministic binding resolution (`controller`), HTTP admin/MCP transport (`httpserver`), SEP-2640 protocol handlers (`mcpserver`), and `*os.Root`-confined skill loading/quarantine (`skills`).
+
+## Global Invariants
+
+- **CRD Schema & Immutability (`api/v1alpha1`)**: `SkillVersion` enforces CEL immutability (`self.image == oldSelf.image`) and digest-pinned OCI references (`^[^\s@]+@sha256:[a-f0-9]{64}$`, max 512 chars); `SkillBindingSpec.SkillRef` enforces `self.name == oldSelf.name`; `SkillCatalog.metadata.name` enforces RFC 1035 DNS labels (`^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`, max 63 chars); `SkillCatalogSpec.MaxSkills` defaults to `25` (`1..50`) and `Replicas` defaults to `1` (`>= 0`).
+- **Deterministic Resolution & Workload Projection (`internal/controller`, `cmd/operator`)**: `ResolveForCatalog` orders competing `SkillBinding`s deterministically by `(CreationTimestamp.Time, Name)`, assigns mount paths `"/skills/" + skillName` and 18-character DNS-1123 volume labels (`VolumeNameForSkill`), enforces `MaxSkills` capacity (`DefaultMaxSkills = 25`), and projects accepted bindings onto owned `apps/v1` `Deployment` (`RollingUpdate` with `MaxUnavailable=0`, `MaxSurge=1`, non-root `UID/GID 65532`, `ReadOnlyRootFilesystem=true`, read-only OCI `Image` volumes) and `ClusterIP` `Service` (`:8080`) resources. `cmd/operator` restricts `Deployment` and `Service` informer caches to `controller.ManagedByLabel == controller.ManagedByValue`.
+- **Skill Validation, Confinement & Readiness Gating (`internal/skills`, `cmd/server`)**: `skills.LoadDir` enforces per-skill ceilings (`MaxVisitedEntriesPerSkill = 2048`, `MaxDirDepth = 32`, `MaxFilesPerSkill = 512`, `MaxBytesPerSkill = 16 MiB`), quarantines symlinks, non-regular files, invalid/binary `SKILL.md` manifests, and cross-mount `frontmatter.name` collisions, and confines reads via `*os.Root`. `cmd/server` starts the admin HTTP listener before `skills.LoadDir` and calls `admin.SetReady(true)` only when `len(catalog.Quarantined()) == 0`.
+- **MCP Transport, Protocol Bounds & Shutdown (`internal/httpserver`, `internal/mcpserver`, `cmd/server`)**: `NewMCPServer` serves stateless JSON-response Streamable HTTP at `/mcp` (`MaxRequestBodyBytes = 1 MiB`), rejects non-empty `Origin` headers with `403`, and caps concurrency via `limitInFlight` (`DefaultMaxInFlight = 16`, returning `503` + `Retry-After: 1`). `mcpserver` clamps `PageSize <= 25`, gates resource reads `> 256 KiB` with `MaxConcurrentLargeReads` (`default 2`, returning `CodeServerBusy = -32000` on timeout), and clamps Prometheus label cardinality via `ClampMethod` and `ErrorCode`. `cmd/server` drains in order: `admin.SetReady(false)` -> MCP server (`15s`) -> Admin server (`5s`) -> `catalog.Close()`.
+
+## Global Side Effects
+
+- **Kubernetes API & Events (`api/v1alpha1`, `cmd/operator`, `internal/controller`)**: `api/v1alpha1` `init()` registers `Skill`, `SkillBinding`, and `SkillCatalog` on `SchemeBuilder`; `carton-operator` reads CRDs, creates/updates owned `apps/v1.Deployment` and `core/v1.Service` objects, updates `SkillBinding.status` and `SkillCatalog.status`, emits `Normal`/`Warning` Kubernetes events, and exposes operator metrics (`:8080`) and health probes (`:8081`).
+- **Filesystem & Open Handles (`internal/skills`, `cmd/server`)**: `skills.init()` registers MIME extension types; `skills.LoadDir` traverses `--skills-dir` and retains open `*os.Root` directory handles for healthy skills until `Catalog.Close()`.
+- **Network Sockets, Logs & Telemetry (`cmd/server`, `internal/httpserver`, `internal/mcpserver`)**: `carton-server` binds TCP sockets on `--admin-addr` (`:9090`) and `--mcp-addr` (`:8080`), emits structured JSON `slog` logs to `stdout`, and mutates Prometheus metrics (`mcp_requests_total`, `mcp_request_duration_seconds`, `http_response_bytes`, `carton_skills_loaded`, `carton_skills_quarantined`) on a dedicated `prometheus.Registry`.
+- **Sample Script Output (`examples/skills/hello-carton/scripts`)**: `greet.sh` writes greeting output to `stdout`.
+
+## System Verification
+
+- Run: `go test ./...`
+- Run (unit tests with race detector & coverage): `task test`
+- Run (envtest integration): `go test -tags=integration -race ./internal/controller/...` (or `task test-integration`)
+
 ## Prerequisites
 
 ### Cluster & Container Runtime
