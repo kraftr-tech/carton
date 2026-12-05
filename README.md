@@ -2,11 +2,9 @@
 
 Kubernetes-native distribution system for AI coding agent skills implementing the Model Context Protocol (MCP) Skills Extension (**SEP-2640**, capability `io.modelcontextprotocol/skills`, Beta).
 
-> **Status**: Phase 2 of 4 done: the toolchain, standalone `carton-server`, and `v1alpha1` CRD schemas/manifests (`Skill`, `SkillCatalog`, `SkillBinding`) are in place. The operator controllers (Phase 3) are not implemented yet. See [docs/designs/carton.md](docs/designs/carton.md).
-
 ## Overview
 
-Carton replaces ad-hoc workstation skill syncing with declarative Kubernetes governance using a single Go module (`github.com/kraftr-tech/carton`) producing two container images:
+Carton replaces ad-hoc workstation skill syncing with declarative Kubernetes governance using a single Go module (`github.com/kraftr-tech/carton`) producing two multi-arch distroless container images:
 
 1. **`carton-operator`** (`mcp.kraftr.tech/v1alpha1`): A `controller-runtime` / Kubebuilder operator managing three namespace-scoped Custom Resource Definitions (CRDs):
    - **`Skill`**: Declares a logical skill and its digest-pinned OCI versions (`spec.versions[]`, `@sha256:...`). Built-in CRD CEL validation prevents single-step in-place digest mutation. No skill payloads are stored in etcd.
@@ -28,6 +26,8 @@ kubectl version
 kubectl get nodes -o custom-columns=NAME:.metadata.name,VERSION:.status.nodeInfo.kubeletVersion,CRI:.status.nodeInfo.containerRuntimeVersion
 ```
 
+On Kubernetes `1.33`–`1.35`, confirm the `ImageVolume` feature gate is enabled on both `kube-apiserver` and `kubelet`. On Kubernetes `>= 1.36`, `ImageVolume` is GA and enabled by default.
+
 ### Skill OCI Image Contract
 
 Skill images must be standard OCI images with tar filesystem layers (for example, `FROM scratch`; not raw non-tar OCI artifact blobs) placing `SKILL.md` at `/` with files readable by UID/GID `65532`:
@@ -37,13 +37,28 @@ Skill images must be standard OCI images with tar filesystem layers (for example
 - No symlinks or non-regular files (sockets, FIFOs, devices)
 - Valid UTF-8 `SKILL.md` with YAML frontmatter containing `name` (`^[a-z0-9]+(-[a-z0-9]+)*$`, `<= 64` chars) and non-whitespace `description` (`<= 1,024` runes)
 
-`Skill.metadata.name` sets the pod mount directory (`/skills/<skill.Name>`) while `SKILL.md` `frontmatter.name` defines the `skill://<name>/...` MCP URI authority; `carton-server` logs the mapping at startup.
+`Skill.metadata.name` sets the pod mount directory (`/skills/<skill.Name>`) while `SKILL.md` `frontmatter.name` defines the `skill://<name>/...` MCP URI authority; `carton-server` logs the mapping at startup (`mount_name` -> `skill_name`).
+
+Example `Dockerfile` packaging [examples/skills/hello-carton](examples/skills/hello-carton):
+
+```dockerfile
+FROM scratch
+COPY --chmod=0555 . /
+```
+
+Build, push, and capture the immutable digest for `Skill.spec.versions[].image`:
+
+```bash
+docker build -t ghcr.io/acme/skills/hello-carton:1.0.0 -f Dockerfile.skill examples/skills/hello-carton
+docker push ghcr.io/acme/skills/hello-carton:1.0.0
+docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/acme/skills/hello-carton:1.0.0
+```
 
 ### Local Development Toolchain
 
 Tool versions are pinned with [`mise`](https://mise.jdx.dev/) (`mise.toml` / `mise.lock`) and tasks run through [`Taskfile.yml`](https://taskfile.dev/):
 
-- Go `1.27.4`, `kubebuilder` `4.16.0`, `kustomize` `5.8.3`, `task` `3.55.0`, `golangci-lint` `2.15.0`, `kubectl` `1.36.7`, `kind` `0.33.0`, `controller-gen` `v0.21.0`, `setup-envtest` (`release-0.24` commit `9bde55fd9c4c`).
+- Go `1.27.4`, `kubebuilder` `4.16.0`, `kustomize` `5.8.3`, `task` `3.55.0`, `golangci-lint` `2.15.0`, `kubectl` `1.36.7`, `kind` `0.33.0`, `controller-gen` `v0.21.0`, `setup-envtest` (`release-0.24`).
 
 ```bash
 mise install          # provision the pinned toolchain
@@ -52,87 +67,171 @@ task run-server       # serve examples/skills: MCP on 127.0.0.1:8080/mcp, admin 
 claude mcp add --transport http carton-local http://127.0.0.1:8080/mcp
 ```
 
-## Planned Workflow (After Phase 3)
+## Build, Test & Deploy
 
-### Build, Test & Deploy
+### Codegen, Tests & Binaries
 
 ```bash
 # Generate DeepCopy, RBAC, and CRD manifests
 task generate manifests
 
-# Run unit tests and linters
+# Run unit tests (race + coverage) and static analysis
 task test lint
 
 # Run envtest integration tests (defaults to ENVTEST_K8S_VERSION=1.36.x)
 task test-integration
 
-# Build operator and server binaries
+# Build local binaries into bin/
 task build-operator build-server
+```
 
+### Container Images (Single-Arch & Multi-Arch)
+
+```bash
+# Local single-arch images (ghcr.io/kraftr-tech/carton-{operator,server}:dev)
+task docker-build-operator docker-build-server
+
+# Multi-arch distroless images (linux/amd64 + linux/arm64)
+VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION="$VERSION" \
+  -f Dockerfile.operator \
+  -t ghcr.io/kraftr-tech/carton-operator:"$VERSION" --push .
+
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION="$VERSION" \
+  -f Dockerfile.server \
+  -t ghcr.io/kraftr-tech/carton-server:"$VERSION" --push .
+```
+
+### Install & Deploy
+
+```bash
 # Install CRDs and deploy carton-operator into namespace carton-system
 task install deploy
 
 # Apply sample Namespace (platform-skills) and sample Skill / SkillCatalog / SkillBinding CRs
+# (replace the placeholder digest in config/samples/skill.yaml with a real pushed skill digest first)
 kubectl apply -k config/samples/
+
+# Remove operator or CRDs
+task undeploy uninstall
 ```
 
-### Governance & Exposure Audits
-
-```bash
-# Inspect catalogs and resolved status
-kubectl get skillcatalogs -n platform-skills
-
-# Audit everywhere a skill (or specific version) is exposed via CRD selectableFields
-kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=sql-review
-kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=sql-review,spec.skillRef.version=1.0.0
-```
+## Governance, RBAC & Exposure Audits
 
 ### Persona RBAC Mapping
 
-Carton retains Kubebuilder's generated per-CRD ClusterRoles (`config/rbac/*_{admin,editor,viewer}_role.yaml`) to separate duties via namespace `RoleBinding`s:
+Carton ships Kubebuilder's generated per-CRD ClusterRoles in `config/rbac/*_{admin,editor,viewer}_role.yaml` (installed with `task deploy`) so platform teams can separate duties via namespace-scoped `RoleBinding`s:
 
 | Persona | Recommended ClusterRole(s) | Scope |
 | :--- | :--- | :--- |
-| **Skill Publisher** | `skill-editor-role` | Publish and version `Skill` CRs |
-| **Platform Engineer** | `skillcatalog-editor-role` | Manage `SkillCatalog` instances and resources |
-| **Domain Governor** | `skillbinding-editor-role` | Bind skills and upgrade pinned versions |
-| **Auditor** | `skill-viewer-role`, `skillcatalog-viewer-role`, `skillbinding-viewer-role` | Read-only exposure inspection |
+| **Skill Publisher** | `carton-skill-editor-role` | Publish and version `Skill` CRs |
+| **Platform Engineer** | `carton-skillcatalog-editor-role` | Manage `SkillCatalog` instances and pod resource overrides |
+| **Domain Governor** | `carton-skillbinding-editor-role` | Bind skills to catalogs and upgrade pinned versions |
+| **Auditor** | `carton-skill-viewer-role`, `carton-skillcatalog-viewer-role`, `carton-skillbinding-viewer-role` | Read-only exposure inspection |
+
+> Note: `config/default/kustomization.yaml` applies `namePrefix: carton-` to ClusterRole names (for example, `skill-editor-role` becomes `carton-skill-editor-role`).
+
+Example namespace `RoleBinding` granting a governance group permission to manage `SkillBinding` objects in `platform-skills`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: domain-governors
+  namespace: platform-skills
+subjects:
+  - kind: Group
+    name: domain-governors@example.com
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: carton-skillbinding-editor-role
+```
+
+### Exposure Audit Commands
+
+```bash
+# Inspect catalogs, endpoints, bound counts, and Ready status
+kubectl get skillcatalogs -n platform-skills
+
+# Audit everywhere a skill (or a specific version) is exposed via CRD selectableFields
+kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=sql-review
+kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=sql-review,spec.skillRef.version=1.0.0
+
+# Inspect resolved boundSkills (including sourceBinding and mountPath)
+kubectl get skillcatalog data-engineering -n platform-skills -o yaml
+```
 
 ## Connecting Claude Code
 
 ### Local Development & Smoke Testing
 
-For local testing only, forward the `ClusterIP` Service (port `8080`) and register the catalog in Claude Code:
+For local development and smoke testing only, forward the catalog `ClusterIP` `Service` (port `8080`) and register the endpoint in Claude Code:
 
 ```bash
 kubectl port-forward -n platform-skills svc/data-engineering 8080:8080
 claude mcp add --transport http data-engineering http://127.0.0.1:8080/mcp
 ```
 
-> **Note**: Disable or remove conflicting local Claude Code skill folders when connecting to a managed `SkillCatalog` to avoid local-vs-MCP skill name collisions. During a rolling version upgrade, clients encountering a SHA-256 mismatch or `-32602` error on cached manifests recover by refetching `skills/get` or `skills/list`.
+### Local-Skill Migration & Rolling-Update Refetch Behavior
+
+- **Local skill name collisions**: When migrating developers from ad-hoc local Claude Code skill directories to a managed `SkillCatalog`, instruct them to disable or remove conflicting local skill folders with the same `name` so the managed MCP skill is used unambiguously.
+- **Rolling-update mixed-version window**: Because SEP-2640 `skill://<name>/<relpath>` URIs are unversioned and stateless HTTP balances requests across replicas, a client reading files mid-rollout (or honoring cached `ttlMs: 60000` manifests afterward) may observe a SHA-256 digest mismatch or JSON-RPC `-32602` error. Refetching `skills/get` or `skills/list` resolves the mismatch once the rollout converges.
 
 ### Production Exposure & Hardening
 
-- **Do not use `kubectl port-forward` in production**: granting `pods/portforward` RBAC in a catalog namespace bypasses `NetworkPolicy`, reaches both `:8080` and pod-internal `:9090`, and drops tunnels when target pods restart during rolling updates.
-- Expose catalogs via an in-cluster `Ingress` or Gateway API `HTTPRoute` paired with `NetworkPolicy` restricting `:8080` to authorized clients and `:9090` (`/healthz`, `/readyz`, `/metrics`) to metrics scrapers.
-- Restrict allowed OCI registries using a Kubernetes native `ValidatingAdmissionPolicy` (CEL, GA in Kubernetes 1.30+) matching `Skill.spec.versions[].image` against approved registry prefixes.
+- **Do not use `kubectl port-forward` in production**: granting `pods/portforward` RBAC in a catalog namespace bypasses `NetworkPolicy`, exposes both `:8080` and pod-internal `:9090`, and drops tunnels when target pods restart during rolling updates.
+- **Ingress / Gateway API + `NetworkPolicy`**: Expose catalogs over an in-cluster `Ingress` or Gateway API `HTTPRoute` paired with a `NetworkPolicy` isolating `:8080` (`/mcp`) to authorized client namespaces and `:9090` (`/healthz`, `/readyz`, `/metrics`) to Prometheus scrapers.
+- **Approved OCI Registry Allowlist (`ValidatingAdmissionPolicy`)**: Because kubelet pulls OCI Image Volumes before `carton-server` runs, restrict `Skill.spec.versions[].image` to approved internal registries using a Kubernetes native `ValidatingAdmissionPolicy` (CEL, GA in Kubernetes 1.30+):
 
-## SRE Triage Quick Reference
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: carton-approved-registries
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["mcp.kraftr.tech"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["skills"]
+  validations:
+    - expression: "object.spec.versions.all(v, v.image.startsWith('ghcr.io/acme/skills/'))"
+      message: "Skill images must come from ghcr.io/acme/skills/"
+```
 
-| Symptom | Where to Inspect | Action |
+## SRE Triage Runbook
+
+| Symptom | Diagnostic Commands & Telemetry | Root Cause & Remediation |
 | :--- | :--- | :--- |
-| **`SkillNotFound` / `VersionNotFound` / `UnresolvedBindings`** | `kubectl describe skillbinding <name> -n platform-skills` and `SkillCatalog` `Degraded` condition | Restore missing `Skill`/version or update/remove the referencing `SkillBinding` |
-| **`VersionConflict`** | `SkillBinding.status.catalogStatuses[]` (`sourceBinding` identifies the winner) and `SkillCatalog` Events | Align bindings on one version or remove the conflicting `SkillBinding` |
-| **`MaxSkillsExceeded`** | `SkillCatalog.status.boundSkillCount` and `SkillBinding.status` | Raise `SkillCatalog.spec.maxSkills` (up to `50`) or unbind unused skills |
-| **Quarantined Skill / `RolloutStalled`** | Surge pod `ERROR` logs (`mount_name`, `reason`, `sub_reason`, `detail`) and `:9090/metrics` (`carton_skills_quarantined{reason}`) | Fix the malformed or colliding OCI skill image (or unbind it); existing healthy replicas stay serving while `/readyz` returns `503` on the surge pod |
-| **`ImagePullBackOff` / `RolloutStalled`** | `kubectl describe pod -n platform-skills -l app.kubernetes.io/instance=<catalog>` | Verify digest exists in registry and `SkillCatalog.spec.imagePullSecrets` is valid |
+| **Skill missing from `skills/list`** | `kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=<skill>`<br>`kubectl get skillcatalog <cat> -n platform-skills -o jsonpath='{.status.boundSkills}'`<br>`kubectl logs -n platform-skills -l app.kubernetes.io/instance=<cat> \| grep 'skill loaded'` | Confirm the `SkillBinding` targets `<cat>`, check `SkillCatalog.status.boundSkills`, and verify `mount_name` -> `skill_name` mapping in startup logs (`frontmatter.name` defines the `skill://` URI authority, not `Skill.metadata.name`). |
+| **Quarantined skill / `RolloutStalled`** | `kubectl describe skillcatalog <cat> -n platform-skills`<br>`kubectl logs -n platform-skills -l app.kubernetes.io/instance=<cat> --tail=200 \| grep 'skill quarantined'`<br>Pod admin metrics: `carton_skills_quarantined{reason}` (`invalid_skill`, `limit_exceeded`, `name_collision`, `io_error`) and `/readyz` (`503`) | Surge pod stays alive (no `startupProbe`) with `/readyz=503` while existing healthy replicas keep serving (`maxUnavailable: 0`). Inspect `mount_name`, `reason`, `sub_reason`, and `detail` in `ERROR` logs, then fix the malformed/colliding OCI image or unbind the offending `SkillBinding`. |
+| **`ImagePullBackOff` / `RolloutStalled`** | `kubectl describe pod -n platform-skills -l app.kubernetes.io/instance=<cat>`<br>`kubectl get events -n platform-skills --sort-by=.lastTimestamp` | Kubelet could not pull one or more digest-pinned `volumes[].image` entries. Verify the digest exists in the registry, node CRI supports KEP-4639 (`containerd >= 2.1` / `CRI-O >= 1.31`), and `SkillCatalog.spec.imagePullSecrets` is present in the same namespace. |
+| **`VersionConflict`** | `kubectl describe skillbinding <name> -n platform-skills`<br>`kubectl describe skillcatalog <cat> -n platform-skills` | Two `SkillBinding`s bind different versions of the same `Skill` to one catalog. `SkillBinding.status.catalogStatuses[].message` names the winning `sourceBinding` (earliest `(creationTimestamp, name)`). Align both bindings on one version or delete the losing binding. |
+| **`SkillNotFound` / `VersionNotFound` / `UnresolvedBindings`** | `kubectl describe skillbinding <name> -n platform-skills`<br>`kubectl get skill <skill> -n platform-skills -o yaml` | The referenced `Skill` CR or version entry in `Skill.spec.versions[]` is missing (for example, pruned while still bound). Restore the missing `Skill`/version or update/delete the referencing `SkillBinding`. |
+| **`MaxSkillsExceeded`** | `kubectl get skillcatalog <cat> -n platform-skills -o jsonpath='{.spec.maxSkills} {.status.boundSkillCount}'`<br>`kubectl describe skillbinding <name> -n platform-skills` | Unique bound skills reached `SkillCatalog.spec.maxSkills` (default `25`, max `50`). Raise `spec.maxSkills` (up to `50`) or remove unused `SkillBinding`s. |
 
-## Implementation Roadmap
+### Key Metrics (`:9090/metrics` on `carton-server`, `:8080/metrics` on `carton-operator`)
 
-1. **Phase 1** (done): `kubebuilder init`, `mise.toml` / `Taskfile.yml` / `.golangci.yml`, and standalone `carton-server` (`internal/skills`, `internal/mcpserver`, `internal/httpserver`, `cmd/server`).
-2. **Phase 2** (done): `Skill`, `SkillCatalog`, and `SkillBinding` CRD schemas (`api/v1alpha1/`), OpenAPI/CEL markers, DeepCopy codegen, CRD manifests, per-CRD RBAC roles, and `config/samples/`.
+- `carton_skills_loaded`: number of healthy indexed skills in the pod catalog
+- `carton_skills_quarantined{reason}`: quarantined directories grouped by bounded reason (`invalid_skill`, `limit_exceeded`, `name_collision`, `io_error`)
+- `mcp_requests_total{mcp_method, jsonrpc_error_code}` & `mcp_request_duration_seconds{mcp_method}`: allowlisted protocol counters and latency histograms
+- `http_response_bytes`: wire response size histogram (`1 KiB`–`32 MiB`)
+- Standard `controller-runtime` workqueue depth, reconcile duration, and error metrics on `carton-operator`
+
+## Implementation Status
+
+All four MVP v1 phases are implemented:
+
+1. **Phase 1**: `kubebuilder init`, `mise.toml` / `Taskfile.yml` / `.golangci.yml`, and standalone `carton-server` (`internal/skills`, `internal/mcpserver`, `internal/httpserver`, `cmd/server`).
+2. **Phase 2**: `Skill`, `SkillCatalog`, and `SkillBinding` CRD schemas (`api/v1alpha1/`), OpenAPI/CEL markers, DeepCopy codegen, CRD manifests, per-CRD RBAC roles, and `config/samples/`.
 3. **Phase 3**: Deterministic resolver, `SkillCatalogReconciler`, `SkillBindingReconciler`, `cmd/operator`, Kustomize manifests, and `envtest` integration tests.
-4. **Phase 4**: Multi-arch distroless Dockerfiles (`Dockerfile.operator`, `Dockerfile.server`) and end-to-end verification on Kubernetes 1.33+/1.36+ with Claude Code.
+4. **Phase 4**: Multi-arch distroless Dockerfiles (`Dockerfile.operator`, `Dockerfile.server`), operations/RBAC/triage documentation, and end-to-end Kubernetes cluster verification.
 
 ## Documentation
 

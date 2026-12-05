@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+
+WORKDIR /workspace
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/server/ cmd/server/
+COPY internal/skills/ internal/skills/
+COPY internal/mcpserver/ internal/mcpserver/
+COPY internal/httpserver/ internal/httpserver/
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=dev
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/carton-server ./cmd/server && \
+    mkdir -p /out/skills && chown 65532:65532 /out/skills && chmod 0755 /out/skills
+
+FROM gcr.io/distroless/static:nonroot
+
+WORKDIR /
+COPY --from=builder /out/carton-server /carton-server
+COPY --from=builder --chown=65532:65532 /out/skills /skills
+
+USER 65532:65532
+EXPOSE 8080 9090
+ENTRYPOINT ["/carton-server"]

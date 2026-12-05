@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+
+WORKDIR /workspace
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY api/ api/
+COPY cmd/operator/ cmd/operator/
+COPY internal/controller/ internal/controller/
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+ARG VERSION=dev
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+    -o /out/carton-operator ./cmd/operator
+
+FROM gcr.io/distroless/static:nonroot
+
+WORKDIR /
+COPY --from=builder /out/carton-operator /carton-operator
+
+USER 65532:65532
+EXPOSE 8080 8081
+ENTRYPOINT ["/carton-operator"]

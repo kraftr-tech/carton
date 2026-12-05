@@ -97,9 +97,9 @@ tasks:
   docker-build-operator:
     desc: Build the operator image.
     cmds:
-      - docker build -f Dockerfile.operator -t {{.OPERATOR_IMG}} .
+      - docker build --build-arg VERSION={{.VERSION}} -f Dockerfile.operator -t {{.OPERATOR_IMG}} .
 
   docker-build-server:
     desc: Build the MCP server image.
     cmds:
-      - docker build -f Dockerfile.server -t {{.SERVER_IMG}} .
+      - docker build --build-arg VERSION={{.VERSION}} -f Dockerfile.server -t {{.SERVER_IMG}} .
