@@ -1,0 +1,105 @@
+# https://taskfile.dev
+version: "3"
+
+vars:
+  OPERATOR_IMG: ghcr.io/kraftr-tech/carton-operator:dev
+  SERVER_IMG: ghcr.io/kraftr-tech/carton-server:dev
+  ENVTEST_K8S_VERSION: 1.36.x
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  LDFLAGS: -s -w -X main.version={{.VERSION}}
+  # Unit-test package roots; roots that do not exist yet (internal/controller before Phase 3) are skipped.
+  UNIT_PKG_RE: /internal/(skills|mcpserver|httpserver|controller)(/|$)
+  SAMPLE_SKILLS_DIR: examples/skills
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  manifests:
+    desc: Generate CRD and RBAC manifests (controller-gen).
+    cmds:
+      - controller-gen crd rbac:roleName=manager-role paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
+
+  generate:
+    desc: Generate DeepCopy code (controller-gen).
+    cmds:
+      - controller-gen object:headerFile="hack/boilerplate.go.txt" paths="./..."
+
+  fmt:
+    desc: Run go fmt.
+    cmds:
+      - go fmt ./...
+
+  vet:
+    desc: Run go vet.
+    cmds:
+      - go vet ./...
+
+  lint:
+    desc: Run golangci-lint.
+    cmds:
+      - golangci-lint run
+
+  test:
+    desc: Run unit tests with the race detector and coverage.
+    cmds:
+      - go test -race -coverprofile=cover.out $(go list ./internal/... | grep -E '{{.UNIT_PKG_RE}}') ./cmd/server/...
+
+  test-integration:
+    desc: Run envtest integration tests.
+    cmds:
+      - ENVTEST_K8S_VERSION={{.ENVTEST_K8S_VERSION}} KUBEBUILDER_ASSETS="$(setup-envtest use {{.ENVTEST_K8S_VERSION}} -p path)" go test -tags=integration -race ./internal/controller/...
+
+  cover:
+    desc: Print per-function coverage from cover.out.
+    deps: [test]
+    cmds:
+      - go tool cover -func=cover.out
+
+  install:
+    desc: Install CRDs into the current kubeconfig cluster.
+    cmds:
+      - kustomize build config/crd | kubectl apply -f -
+
+  uninstall:
+    desc: Uninstall CRDs from the current kubeconfig cluster.
+    cmds:
+      - kustomize build config/crd | kubectl delete --ignore-not-found -f -
+
+  deploy:
+    desc: Deploy the operator to the current kubeconfig cluster.
+    cmds:
+      - kustomize build config/default | kubectl apply -f -
+
+  undeploy:
+    desc: Remove the operator from the current kubeconfig cluster.
+    cmds:
+      - kustomize build config/default | kubectl delete --ignore-not-found -f -
+
+  build-operator:
+    desc: Build the operator binary.
+    cmds:
+      - go build -ldflags "{{.LDFLAGS}}" -o bin/carton-operator ./cmd/operator
+
+  build-server:
+    desc: Build the MCP server binary.
+    cmds:
+      - go build -ldflags "{{.LDFLAGS}}" -o bin/carton-server ./cmd/server
+
+  run-server:
+    desc: Serve the sample skills locally (MCP on :8080/mcp, admin on :9090).
+    deps: [build-server]
+    cmds:
+      - ./bin/carton-server --skills-dir={{.SAMPLE_SKILLS_DIR}} --mcp-addr=127.0.0.1:8080 --admin-addr=127.0.0.1:9090 {{.CLI_ARGS}}
+
+  docker-build-operator:
+    desc: Build the operator image.
+    cmds:
+      - docker build -f Dockerfile.operator -t {{.OPERATOR_IMG}} .
+
+  docker-build-server:
+    desc: Build the MCP server image.
+    cmds:
+      - docker build -f Dockerfile.server -t {{.SERVER_IMG}} .

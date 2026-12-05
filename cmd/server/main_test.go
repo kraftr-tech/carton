@@ -1,0 +1,224 @@
+/*
+Copyright 2026 Kraftr.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestParseFlagsErrors(t *testing.T) {
+	for _, args := range [][]string{
+		{"--max-in-flight=0"},
+		{"--max-concurrent-large-reads=-1"},
+		{"--log-level=verbose"},
+		{"--unknown"},
+		{"extra-arg"},
+		{"-h"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(context.Background(), args, io.Discard, &stderr); code != exitUsage {
+			t.Errorf("run(%v) = %d, want %d", args, code, exitUsage)
+		}
+	}
+	cfg, err := parseFlags([]string{"--log-level=DEBUG"}, io.Discard)
+	if err != nil || cfg.logLevel.String() != "DEBUG" || cfg.skillsDir != "/skills" ||
+		cfg.mcpAddr != ":8080" || cfg.adminAddr != ":9090" || cfg.maxInFlight != 16 || cfg.maxConcurrentLargeReads != 2 {
+		t.Fatalf("defaults: %+v, %v", cfg, err)
+	}
+}
+
+type started struct {
+	mcp, admin string
+	logs       *syncBuffer
+	cancel     context.CancelFunc
+	done       chan int
+}
+
+func start(t *testing.T, skillsDir string, extra ...string) *started {
+	t.Helper()
+	addrs := make(chan [2]string, 1)
+	onListening = func(m, a net.Addr) { addrs <- [2]string{m.String(), a.String()} }
+	t.Cleanup(func() { onListening = func(_, _ net.Addr) {} })
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &started{logs: &syncBuffer{}, cancel: cancel, done: make(chan int, 1)}
+	args := append([]string{"--skills-dir=" + skillsDir, "--mcp-addr=127.0.0.1:0", "--admin-addr=127.0.0.1:0"}, extra...)
+	go func() { s.done <- run(ctx, args, s.logs, io.Discard) }()
+	select {
+	case a := <-addrs:
+		s.mcp, s.admin = a[0], a[1]
+	case code := <-s.done:
+		t.Fatalf("run exited early with %d:\n%s", code, s.logs.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not start")
+	}
+	return s
+}
+
+func (s *started) stop(t *testing.T) int {
+	t.Helper()
+	s.cancel()
+	select {
+	case code := <-s.done:
+		return code
+	case <-time.After(20 * time.Second):
+		t.Fatal("server did not stop")
+		return -1
+	}
+}
+
+func status(t *testing.T, url string) int {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func writeSkill(t *testing.T, dir, mount, name string) {
+	t.Helper()
+	p := filepath.Join(dir, mount, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md := "---\nname: " + name + "\ndescription: d\n---\nbody\n"
+	if err := os.WriteFile(p, []byte(md), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunHealthy(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "hello", "hello")
+	s := start(t, dir, "--log-level=debug")
+	if code := status(t, "http://"+s.admin+"/readyz"); code != http.StatusOK {
+		t.Fatalf("readyz = %d", code)
+	}
+	body := `{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}`
+	req, _ := http.NewRequest(http.MethodPost, "http://"+s.mcp+"/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "skill://hello/SKILL.md") {
+		t.Fatalf("skills/list: %d %s", resp.StatusCode, b)
+	}
+	if code := s.stop(t); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	logs := s.logs.String()
+	for _, want := range []string{`"msg":"skill loaded"`, `"mount_name":"hello"`, `"msg":"stopped"`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("logs missing %s:\n%s", want, logs)
+		}
+	}
+}
+
+func TestRunQuarantineWithholdsReadiness(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "a", "dup")
+	writeSkill(t, dir, "b", "dup")
+	s := start(t, dir)
+	if code := status(t, "http://"+s.admin+"/readyz"); code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz = %d, want 503", code)
+	}
+	if code := status(t, "http://"+s.admin+"/healthz"); code != http.StatusOK {
+		t.Fatalf("healthz = %d", code)
+	}
+	if code := s.stop(t); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(s.logs.String(), `"reason":"name_collision"`) {
+		t.Fatalf("quarantine not logged:\n%s", s.logs.String())
+	}
+}
+
+func TestRunEmptyCatalogIsReady(t *testing.T) {
+	s := start(t, filepath.Join(t.TempDir(), "missing"))
+	if code := status(t, "http://"+s.admin+"/readyz"); code != http.StatusOK {
+		t.Fatalf("readyz = %d", code)
+	}
+	if code := s.stop(t); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+}
+
+func TestRunFailures(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for name, args := range map[string][]string{
+		"admin bind":     {"--admin-addr=" + busy.Addr().String(), "--mcp-addr=127.0.0.1:0", "--skills-dir=" + dir},
+		"mcp bind":       {"--mcp-addr=" + busy.Addr().String(), "--admin-addr=127.0.0.1:0", "--skills-dir=" + dir},
+		"skills is file": {"--skills-dir=" + file, "--mcp-addr=127.0.0.1:0", "--admin-addr=127.0.0.1:0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code := run(context.Background(), args, io.Discard, io.Discard); code != exitError {
+				t.Fatalf("exit = %d, want %d", code, exitError)
+			}
+		})
+	}
+}
+
+func TestServeErr(t *testing.T) {
+	if serveErr("x", nil) != nil || serveErr("x", http.ErrServerClosed) != nil {
+		t.Fatal("graceful errors must be nil")
+	}
+	if err := serveErr("x", io.EOF); err == nil || !strings.Contains(err.Error(), "x listener") {
+		t.Fatalf("serveErr = %v", err)
+	}
+}

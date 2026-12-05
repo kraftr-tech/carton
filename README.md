@@ -2,7 +2,7 @@
 
 Kubernetes-native distribution system for AI coding agent skills implementing the Model Context Protocol (MCP) Skills Extension (**SEP-2640**, capability `io.modelcontextprotocol/skills`, Beta).
 
-> **Status**: Design finalized ([docs/designs/carton.md](docs/designs/carton.md)). Implementation is scheduled across four phases and has not been scaffolded yet.
+> **Status**: Phase 1 of 4 done: the toolchain is set up and the standalone `carton-server` works. CRDs (Phase 2) and the operator (Phase 3) are not implemented yet. See [docs/designs/carton.md](docs/designs/carton.md).
 
 ## Overview
 
@@ -41,11 +41,18 @@ Skill images must be standard OCI images with tar filesystem layers (for example
 
 ### Local Development Toolchain
 
-Tool versions are managed via [`mise`](https://mise.jdx.dev/) (`mise.toml` / `mise.lock`) and [`Taskfile.yml`](https://taskfile.dev/) once Phase 1 is scaffolded:
+Tool versions are pinned with [`mise`](https://mise.jdx.dev/) (`mise.toml` / `mise.lock`) and tasks run through [`Taskfile.yml`](https://taskfile.dev/):
 
-- Go `1.27`, `kubebuilder` (v4), `kustomize` (v5), `task` (v3), `golangci-lint` (v2), `kubectl` (v1.36), `kind`, `controller-gen` (`v0.21.0`), `setup-envtest` (`release-0.24`).
+- Go `1.27.4`, `kubebuilder` `4.16.0`, `kustomize` `5.8.3`, `task` `3.55.0`, `golangci-lint` `2.15.0`, `kubectl` `1.36.7`, `kind` `0.33.0`, `controller-gen` `v0.21.0`, `setup-envtest` (`release-0.24` commit `9bde55fd9c4c`).
 
-## Planned Workflow (Post-Scaffolding)
+```bash
+mise install          # provision the pinned toolchain
+task test lint        # unit tests (race + coverage) and golangci-lint
+task run-server       # serve examples/skills: MCP on 127.0.0.1:8080/mcp, admin on 127.0.0.1:9090
+claude mcp add --transport http carton-local http://127.0.0.1:8080/mcp
+```
+
+## Planned Workflow (After Phase 3)
 
 ### Build, Test & Deploy
 
@@ -122,7 +129,7 @@ claude mcp add --transport http data-engineering http://127.0.0.1:8080/mcp
 
 ## Implementation Roadmap
 
-1. **Phase 1**: `kubebuilder init`, `mise.toml` / `Taskfile.yml` / `.golangci.yml`, and standalone `carton-server` (`internal/skills`, `internal/mcpserver`, `internal/httpserver`, `cmd/server`).
+1. **Phase 1** (done): `kubebuilder init`, `mise.toml` / `Taskfile.yml` / `.golangci.yml`, and standalone `carton-server` (`internal/skills`, `internal/mcpserver`, `internal/httpserver`, `cmd/server`).
 2. **Phase 2**: `Skill`, `SkillCatalog`, and `SkillBinding` CRD schemas (`api/v1alpha1/`), OpenAPI/CEL markers, DeepCopy codegen, CRD manifests, per-CRD RBAC roles, and `config/samples/`.
 3. **Phase 3**: Deterministic resolver, `SkillCatalogReconciler`, `SkillBindingReconciler`, `cmd/operator`, Kustomize manifests, and `envtest` integration tests.
 4. **Phase 4**: Multi-arch distroless Dockerfiles (`Dockerfile.operator`, `Dockerfile.server`) and end-to-end verification on Kubernetes 1.33+/1.36+ with Claude Code.

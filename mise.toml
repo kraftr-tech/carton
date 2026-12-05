@@ -1,0 +1,13 @@
+[tools]
+go = "1.27.4"
+kubebuilder = "4.16.0"
+kustomize = "5.8.3"
+task = "3.55.0"
+golangci-lint = "2.15.0"
+kubectl = "1.36.7"
+kind = "0.33.0"
+"go:sigs.k8s.io/controller-tools/cmd/controller-gen" = "v0.21.0"
+"go:sigs.k8s.io/controller-runtime/tools/setup-envtest" = "v0.24.2-0.20261123162830-9bde55fd9c4c"
+
+[settings]
+lockfile = true
