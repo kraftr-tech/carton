@@ -235,6 +235,7 @@ All four MVP v1 phases are implemented:
 
 ## Documentation
 
+- **Contributing Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Architecture & Detailed Design**: [docs/designs/carton.md](docs/designs/carton.md)
 - **Predecessor Ideation Brief**: [docs/designs/concepts_brief.md](docs/designs/concepts_brief.md)
 

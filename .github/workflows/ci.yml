@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Codegen, Manifests & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install toolchain (mise)
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Cache Go build and modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-verify-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-verify-
+            ${{ runner.os }}-go-
+
+      - name: Verify generated DeepCopy, RBAC and CRD manifests
+        run: |
+          task generate manifests
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+
+      - name: Validate Kustomize overlays
+        run: |
+          kustomize build config/crd > /dev/null
+          kustomize build config/default > /dev/null
+          kustomize build config/samples > /dev/null
+
+      - name: Run go vet and golangci-lint
+        run: |
+          task vet lint
+          golangci-lint run --build-tags=integration
+
+      - name: Build operator and server binaries
+        run: task build-operator build-server
+
+  test:
+    name: Unit Tests & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install toolchain (mise)
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Cache Go build and modules
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-test-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-test-
+            ${{ runner.os }}-go-
+
+      - name: Run unit tests with race detector
+        run: task test
+
+      - name: Enforce statement coverage thresholds
+        run: |
+          go tool cover -func=cover.out
+          check_cov() {
+            prefix="$1"
+            min="$2"
+            pct=$(awk -v p="$prefix" '
+              NR > 1 && index($1, p) == 1 {
+                total += $2
+                if ($3 > 0) covered += $2
+              }
+              END {
+                if (total == 0) { printf "0.0" } else { printf "%.1f", (covered * 100.0) / total }
+              }
+            ' cover.out)
+            echo "Coverage ${prefix}: ${pct}% (min ${min}%)"
+            awk -v pct="$pct" -v min="$min" 'BEGIN { exit !(pct + 0 >= min + 0) }'
+          }
+          check_cov "github.com/kraftr-tech/carton/internal/skills/" 85
+          check_cov "github.com/kraftr-tech/carton/internal/controller/resolver.go:" 85
+          check_cov "github.com/kraftr-tech/carton/internal/mcpserver/" 80
+          check_cov "github.com/kraftr-tech/carton/internal/httpserver/" 80
+
+  test-integration:
+    name: Integration Tests (envtest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install toolchain (mise)
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Cache Go build, modules and envtest assets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.local/share/kubebuilder-envtest
+          key: ${{ runner.os }}-go-integration-${{ hashFiles('go.sum', 'Taskfile.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-go-integration-
+            ${{ runner.os }}-go-
+
+      - name: Run envtest integration suite
+        run: task test-integration
+
+  docker:
+    name: Multi-Arch Image (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: operator
+            dockerfile: Dockerfile.operator
+          - target: server
+            dockerfile: Dockerfile.server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build multi-arch distroless image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: |
+            VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,scope=${{ matrix.target }},mode=max
