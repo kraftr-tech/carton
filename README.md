@@ -131,6 +131,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -t ghcr.io/kraftr-tech/carton-server:"$VERSION" --push .
 ```
 
+Pushing a `v*` tag whose commit is on `main` automatically builds and publishes both multi-arch images (`ghcr.io/kraftr-tech/carton-operator` and `ghcr.io/kraftr-tech/carton-server`) to GHCR via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) once all CI checks pass.
+
 ### Install & Deploy
 
 ```bash
