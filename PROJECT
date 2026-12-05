@@ -8,4 +8,29 @@ layout:
 - go.kubebuilder.io/v4
 projectName: carton
 repo: github.com/kraftr-tech/carton
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kraftr.tech
+  group: mcp
+  kind: Skill
+  path: github.com/kraftr-tech/carton/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kraftr.tech
+  group: mcp
+  kind: SkillCatalog
+  path: github.com/kraftr-tech/carton/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kraftr.tech
+  group: mcp
+  kind: SkillBinding
+  path: github.com/kraftr-tech/carton/api/v1alpha1
+  version: v1alpha1
 version: "3"

@@ -9,3 +9,17 @@ resources:
 - role_binding.yaml
 - leader_election_role.yaml
 - leader_election_role_binding.yaml
+# For each CRD, "Admin", "Editor" and "Viewer" roles are scaffolded by
+# default, aiding admins in cluster management. Those roles are
+# not used by the carton itself. You can comment the following lines
+# if you do not want those helpers be installed with your Project.
+- skillbinding_admin_role.yaml
+- skillbinding_editor_role.yaml
+- skillbinding_viewer_role.yaml
+- skillcatalog_admin_role.yaml
+- skillcatalog_editor_role.yaml
+- skillcatalog_viewer_role.yaml
+- skill_admin_role.yaml
+- skill_editor_role.yaml
+- skill_viewer_role.yaml
+

@@ -1,0 +1,7 @@
+## Append samples of your project ##
+resources:
+- namespace.yaml
+- skill.yaml
+- skillcatalog.yaml
+- skillbinding.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

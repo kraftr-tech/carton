@@ -2,7 +2,7 @@
 
 Kubernetes-native distribution system for AI coding agent skills implementing the Model Context Protocol (MCP) Skills Extension (**SEP-2640**, capability `io.modelcontextprotocol/skills`, Beta).
 
-> **Status**: Phase 1 of 4 done: the toolchain is set up and the standalone `carton-server` works. CRDs (Phase 2) and the operator (Phase 3) are not implemented yet. See [docs/designs/carton.md](docs/designs/carton.md).
+> **Status**: Phase 2 of 4 done: the toolchain, standalone `carton-server`, and `v1alpha1` CRD schemas/manifests (`Skill`, `SkillCatalog`, `SkillBinding`) are in place. The operator controllers (Phase 3) are not implemented yet. See [docs/designs/carton.md](docs/designs/carton.md).
 
 ## Overview
 
@@ -130,7 +130,7 @@ claude mcp add --transport http data-engineering http://127.0.0.1:8080/mcp
 ## Implementation Roadmap
 
 1. **Phase 1** (done): `kubebuilder init`, `mise.toml` / `Taskfile.yml` / `.golangci.yml`, and standalone `carton-server` (`internal/skills`, `internal/mcpserver`, `internal/httpserver`, `cmd/server`).
-2. **Phase 2**: `Skill`, `SkillCatalog`, and `SkillBinding` CRD schemas (`api/v1alpha1/`), OpenAPI/CEL markers, DeepCopy codegen, CRD manifests, per-CRD RBAC roles, and `config/samples/`.
+2. **Phase 2** (done): `Skill`, `SkillCatalog`, and `SkillBinding` CRD schemas (`api/v1alpha1/`), OpenAPI/CEL markers, DeepCopy codegen, CRD manifests, per-CRD RBAC roles, and `config/samples/`.
 3. **Phase 3**: Deterministic resolver, `SkillCatalogReconciler`, `SkillBindingReconciler`, `cmd/operator`, Kustomize manifests, and `envtest` integration tests.
 4. **Phase 4**: Multi-arch distroless Dockerfiles (`Dockerfile.operator`, `Dockerfile.server`) and end-to-end verification on Kubernetes 1.33+/1.36+ with Claude Code.
 

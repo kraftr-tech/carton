@@ -1,0 +1,11 @@
+apiVersion: mcp.kraftr.tech/v1alpha1
+kind: SkillCatalog
+metadata:
+  labels:
+    app.kubernetes.io/name: carton
+    app.kubernetes.io/managed-by: kustomize
+  name: data-engineering
+  namespace: platform-skills
+spec:
+  replicas: 1
+  maxSkills: 25

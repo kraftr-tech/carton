@@ -1,0 +1,14 @@
+apiVersion: mcp.kraftr.tech/v1alpha1
+kind: SkillBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: carton
+    app.kubernetes.io/managed-by: kustomize
+  name: sql-review-exposure
+  namespace: platform-skills
+spec:
+  skillRef:
+    name: sql-review
+    version: 1.0.0
+  catalogRefs:
+    - name: data-engineering
