@@ -8,7 +8,7 @@ vars:
   VERSION:
     sh: git describe --tags --always --dirty 2>/dev/null || echo dev
   LDFLAGS: -s -w -X main.version={{.VERSION}}
-  # Unit-test package roots; roots that do not exist yet (internal/controller before Phase 3) are skipped.
+  # Unit-test package roots.
   UNIT_PKG_RE: /internal/(skills|mcpserver|httpserver|controller)(/|$)
   SAMPLE_SKILLS_DIR: examples/skills
 
@@ -45,7 +45,7 @@ tasks:
   test:
     desc: Run unit tests with the race detector and coverage.
     cmds:
-      - go test -race -coverprofile=cover.out $(go list ./internal/... | grep -E '{{.UNIT_PKG_RE}}') ./cmd/server/...
+      - go test -race -coverprofile=cover.out $(go list ./internal/... | grep -E '{{.UNIT_PKG_RE}}') ./cmd/server/... ./cmd/operator/...
 
   test-integration:
     desc: Run envtest integration tests.

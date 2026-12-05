@@ -1,0 +1,212 @@
+/*
+Copyright 2026 Kraftr.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package controller implements the Carton Kubernetes controllers and
+// deterministic SkillBinding resolution logic.
+package controller
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"slices"
+
+	v1alpha1 "github.com/kraftr-tech/carton/api/v1alpha1"
+)
+
+const (
+	// DefaultMaxSkills is the default maximum number of distinct skills mounted
+	// into a SkillCatalog when spec.maxSkills is unset.
+	DefaultMaxSkills = 25
+
+	skillsMountPrefix = "/skills/"
+)
+
+// ResolvedSkill describes a single accepted (Skill, version) pair to be mounted
+// into a SkillCatalog Deployment.
+type ResolvedSkill struct {
+	SkillName      string
+	Version        string
+	SourceBinding  string
+	ImageReference string
+	MountPath      string
+}
+
+// ConflictDetail records a SkillBinding whose requested version conflicted with
+// an earlier-ordered binding for the same Skill on the same SkillCatalog.
+type ConflictDetail struct {
+	BindingName      string
+	SkillName        string
+	RequestedVersion string
+	WinningVersion   string
+	WinningBinding   string
+}
+
+// OverflowDetail records a SkillBinding skipped because the SkillCatalog
+// reached its maxSkills capacity.
+type OverflowDetail struct {
+	BindingName string
+	SkillName   string
+}
+
+// ResolutionResult holds the deterministic outcome of resolving all namespace
+// SkillBindings targeting a single SkillCatalog.
+type ResolutionResult struct {
+	Accepted        []ResolvedSkill
+	Conflicts       []ConflictDetail
+	Overflowed      []OverflowDetail
+	MissingSkills   []string
+	MissingVersions []string
+}
+
+// VolumeNameForSkill returns a deterministic, collision-free DNS-1123 label
+// volume name (18 characters, well below the 63-character Kubernetes limit)
+// derived from the Skill CR metadata.name.
+func VolumeNameForSkill(crName string) string {
+	sum := sha256.Sum256([]byte(crName))
+	return "skill-" + hex.EncodeToString(sum[:])[:12]
+}
+
+// ResolveForCatalog deterministically resolves all SkillBindings targeting
+// catalog against skillsByName using only spec fields. Matching bindings are
+// processed in (creationTimestamp, metadata.name) order and Accepted skills are
+// returned sorted lexicographically by SkillName.
+func ResolveForCatalog(
+	catalog *v1alpha1.SkillCatalog,
+	bindings []v1alpha1.SkillBinding,
+	skillsByName map[string]*v1alpha1.Skill,
+) ResolutionResult {
+	var res ResolutionResult
+	if catalog == nil {
+		return res
+	}
+
+	maxSkills := DefaultMaxSkills
+	if catalog.Spec.MaxSkills != nil {
+		maxSkills = int(*catalog.Spec.MaxSkills)
+	}
+
+	matching := make([]v1alpha1.SkillBinding, 0, len(bindings))
+	for _, b := range bindings {
+		if bindingTargetsCatalog(&b, catalog.Name) {
+			matching = append(matching, b)
+		}
+	}
+
+	slices.SortFunc(matching, compareBindings)
+
+	acceptedBySkill := make(map[string]ResolvedSkill)
+	seenMissingSkills := make(map[string]struct{})
+	seenMissingVersions := make(map[string]struct{})
+
+	for _, b := range matching {
+		skillName := b.Spec.SkillRef.Name
+		version := b.Spec.SkillRef.Version
+
+		skill := skillsByName[skillName]
+		if skill == nil {
+			if _, ok := seenMissingSkills[skillName]; !ok {
+				seenMissingSkills[skillName] = struct{}{}
+				res.MissingSkills = append(res.MissingSkills, skillName)
+			}
+			continue
+		}
+
+		imageRef, found := findSkillVersion(skill, version)
+		if !found {
+			key := skillName + "@" + version
+			if _, ok := seenMissingVersions[key]; !ok {
+				seenMissingVersions[key] = struct{}{}
+				res.MissingVersions = append(res.MissingVersions, key)
+			}
+			continue
+		}
+
+		if existing, exists := acceptedBySkill[skillName]; exists {
+			if existing.Version == version {
+				// Idempotent union: keep earliest SourceBinding.
+				continue
+			}
+			res.Conflicts = append(res.Conflicts, ConflictDetail{
+				BindingName:      b.Name,
+				SkillName:        skillName,
+				RequestedVersion: version,
+				WinningVersion:   existing.Version,
+				WinningBinding:   existing.SourceBinding,
+			})
+			continue
+		}
+
+		if len(acceptedBySkill) >= maxSkills {
+			res.Overflowed = append(res.Overflowed, OverflowDetail{
+				BindingName: b.Name,
+				SkillName:   skillName,
+			})
+			continue
+		}
+
+		acceptedBySkill[skillName] = ResolvedSkill{
+			SkillName:      skillName,
+			Version:        version,
+			SourceBinding:  b.Name,
+			ImageReference: imageRef,
+			MountPath:      skillsMountPrefix + skillName,
+		}
+	}
+
+	if len(acceptedBySkill) > 0 {
+		res.Accepted = make([]ResolvedSkill, 0, len(acceptedBySkill))
+		for _, s := range acceptedBySkill {
+			res.Accepted = append(res.Accepted, s)
+		}
+		slices.SortFunc(res.Accepted, func(a, b ResolvedSkill) int {
+			return cmp.Compare(a.SkillName, b.SkillName)
+		})
+	}
+
+	slices.Sort(res.MissingSkills)
+	slices.Sort(res.MissingVersions)
+
+	return res
+}
+
+func bindingTargetsCatalog(b *v1alpha1.SkillBinding, catalogName string) bool {
+	for _, ref := range b.Spec.CatalogRefs {
+		if ref.Name == catalogName {
+			return true
+		}
+	}
+	return false
+}
+
+func compareBindings(a, b v1alpha1.SkillBinding) int {
+	if !a.CreationTimestamp.Time.Equal(b.CreationTimestamp.Time) {
+		if a.CreationTimestamp.Time.Before(b.CreationTimestamp.Time) {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(a.Name, b.Name)
+}
+
+func findSkillVersion(skill *v1alpha1.Skill, version string) (string, bool) {
+	for _, v := range skill.Spec.Versions {
+		if v.Version == version {
+			return v.Image, true
+		}
+	}
+	return "", false
+}
