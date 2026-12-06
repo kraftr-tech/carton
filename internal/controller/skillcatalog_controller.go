@@ -76,6 +76,7 @@ const (
 	reasonVersionConflict    = "VersionConflict"
 	reasonMaxSkillsExceeded  = "MaxSkillsExceeded"
 	reasonUnresolvedBindings = "UnresolvedBindings"
+	reasonMissingPullCreds   = "MissingPullCredentials"
 )
 
 // SkillCatalogReconciler reconciles a SkillCatalog object into a dedicated
@@ -93,6 +94,7 @@ type SkillCatalogReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 // Reconcile projects all namespace SkillBindings targeting the requested
 // SkillCatalog onto its owned Deployment and ClusterIP Service, then updates
@@ -122,7 +124,12 @@ func (r *SkillCatalogReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		skillsByName[s.Name] = s
 	}
 
-	res := ResolveForCatalog(&catalog, bindingList.Items, skillsByName)
+	secretsByName, err := listSkillPullSecrets(ctx, r.Client, catalog.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	res := ResolveForCatalog(&catalog, bindingList.Items, skillsByName, secretsByName)
 
 	deploy, err := r.reconcileDeployment(ctx, &catalog, res.Accepted)
 	if err != nil {
@@ -202,13 +209,7 @@ func (r *SkillCatalogReconciler) reconcileDeployment(
 			},
 		}
 
-		if len(catalog.Spec.ImagePullSecrets) > 0 {
-			secrets := make([]corev1.LocalObjectReference, len(catalog.Spec.ImagePullSecrets))
-			copy(secrets, catalog.Spec.ImagePullSecrets)
-			podSpec.ImagePullSecrets = secrets
-		} else {
-			podSpec.ImagePullSecrets = nil
-		}
+		podSpec.ImagePullSecrets = PodPullSecrets(catalog, accepted)
 
 		var volumes []corev1.Volume
 		var mounts []corev1.VolumeMount
@@ -473,6 +474,14 @@ func buildDegradedCondition(
 		}
 		parts = append(parts, "unresolved bindings ("+strings.Join(missing, "; ")+")")
 	}
+	if len(res.CredentialIssues) > 0 {
+		reasons = append(reasons, reasonMissingPullCreds)
+		issues := make([]string, 0, len(res.CredentialIssues))
+		for _, c := range res.CredentialIssues {
+			issues = append(issues, fmt.Sprintf("%s@%s from %s: %s", c.SkillName, c.Version, c.BindingName, c.Message))
+		}
+		parts = append(parts, "missing pull credentials: "+strings.Join(issues, ", "))
+	}
 
 	if len(reasons) == 0 {
 		return metav1.Condition{
@@ -542,6 +551,10 @@ func (r *SkillCatalogReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&v1alpha1.Skill{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForSkill),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		Watches(
+			&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForSecret),
 		).
 		Complete(r)
 }
@@ -618,4 +631,44 @@ func (r *SkillCatalogReconciler) requestsForSkill(ctx context.Context, obj clien
 		}
 	}
 	return reqs
+}
+
+func (r *SkillCatalogReconciler) requestsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	var skillList v1alpha1.SkillList
+	if err := r.List(ctx, &skillList, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing Skills for Secret watch", "secret", obj.GetName())
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var reqs []reconcile.Request
+	for i := range skillList.Items {
+		if !skillReferencesSecret(&skillList.Items[i], obj.GetName()) {
+			continue
+		}
+		for _, req := range r.requestsForSkill(ctx, &skillList.Items[i]) {
+			if _, ok := seen[req.Name]; ok {
+				continue
+			}
+			seen[req.Name] = struct{}{}
+			reqs = append(reqs, req)
+		}
+	}
+	return reqs
+}
+
+// listSkillPullSecrets returns the opted-in pull Secrets of namespace keyed by name.
+func listSkillPullSecrets(ctx context.Context, c client.Reader, namespace string) (map[string]*corev1.Secret, error) {
+	var secretList corev1.SecretList
+	if err := c.List(ctx, &secretList,
+		client.InNamespace(namespace),
+		client.MatchingLabels{SkillPullSecretLabel: SkillPullSecretLabelValue},
+	); err != nil {
+		return nil, err
+	}
+	secretsByName := make(map[string]*corev1.Secret, len(secretList.Items))
+	for i := range secretList.Items {
+		secretsByName[secretList.Items[i].Name] = &secretList.Items[i]
+	}
+	return secretsByName, nil
 }

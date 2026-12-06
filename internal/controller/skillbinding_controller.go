@@ -58,6 +58,8 @@ const (
 	StateVersionConflict = "VersionConflict"
 	// StateMaxSkillsExceeded indicates the target SkillCatalog has reached its maxSkills limit.
 	StateMaxSkillsExceeded = "MaxSkillsExceeded"
+	// StateMissingPullCredentials indicates the Skill's imagePullSecrets do not cover its registry.
+	StateMissingPullCredentials = "MissingPullCredentials"
 )
 
 const (
@@ -70,6 +72,7 @@ const (
 	reasonMissingCatalog           = "MissingCatalog"
 	reasonConflictingVersionBound  = "ConflictingVersionBound"
 	reasonCatalogCapacityReached   = "CatalogCapacityReached"
+	reasonPullSecretMismatch       = "PullSecretMismatch"
 
 	// Aggregate SkillBinding Ready condition reasons.
 	reasonAllBound       = "AllBound"
@@ -89,6 +92,7 @@ type SkillBindingReconciler struct {
 // +kubebuilder:rbac:groups=mcp.kraftr.tech,resources=skillbindings;skills;skillcatalogs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=mcp.kraftr.tech,resources=skillbindings/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 // Reconcile computes per-catalog binding statuses and aggregate readiness for
 // the requested SkillBinding.
@@ -114,8 +118,18 @@ func (r *SkillBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	versionFound := false
+	var imageRef string
 	if skillFound {
-		_, versionFound = findSkillVersion(&skill, version)
+		imageRef, versionFound = findSkillVersion(&skill, version)
+	}
+
+	var credErr error
+	if versionFound && len(skill.Spec.ImagePullSecrets) > 0 {
+		secretsByName, err := listSkillPullSecrets(ctx, r.Client, binding.Namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		credErr = CheckSkillPullCredentials(&skill, imageRef, secretsByName)
 	}
 
 	sortedRefs := make([]v1alpha1.CatalogReference, len(binding.Spec.CatalogRefs))
@@ -129,7 +143,7 @@ func (r *SkillBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	pendingCount := 0
 
 	for _, ref := range sortedRefs {
-		cs, err := r.evaluateTarget(ctx, &binding, ref.Name, skillFound, versionFound)
+		cs, err := r.evaluateTarget(ctx, &binding, ref.Name, skillFound, versionFound, credErr)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -195,6 +209,7 @@ func (r *SkillBindingReconciler) evaluateTarget(
 	catalogName string,
 	skillFound bool,
 	versionFound bool,
+	credErr error,
 ) (v1alpha1.CatalogBindingStatus, error) {
 	skillName := binding.Spec.SkillRef.Name
 	version := binding.Spec.SkillRef.Version
@@ -214,6 +229,15 @@ func (r *SkillBindingReconciler) evaluateTarget(
 			State:   StateVersionNotFound,
 			Reason:  reasonMissingVersion,
 			Message: fmt.Sprintf("Version %s not found on Skill %s", version, skillName),
+		}, nil
+	}
+
+	if credErr != nil {
+		return v1alpha1.CatalogBindingStatus{
+			Name:    catalogName,
+			State:   StateMissingPullCredentials,
+			Reason:  reasonPullSecretMismatch,
+			Message: credErr.Error(),
 		}, nil
 	}
 
@@ -323,6 +347,10 @@ func (r *SkillBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.requestsForCatalog),
 			builder.WithPredicates(catalogBindingPredicate()),
 		).
+		Watches(
+			&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.requestsForSecret),
+		).
 		Complete(r)
 }
 
@@ -378,6 +406,22 @@ func (r *SkillBindingReconciler) requestsForCatalog(ctx context.Context, obj cli
 		reqs = append(reqs, reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: b.Namespace, Name: b.Name},
 		})
+	}
+	return reqs
+}
+
+func (r *SkillBindingReconciler) requestsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	var skillList v1alpha1.SkillList
+	if err := r.List(ctx, &skillList, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing Skills for Secret watch", "secret", obj.GetName())
+		return nil
+	}
+
+	var reqs []reconcile.Request
+	for i := range skillList.Items {
+		if skillReferencesSecret(&skillList.Items[i], obj.GetName()) {
+			reqs = append(reqs, r.requestsForSkill(ctx, &skillList.Items[i])...)
+		}
 	}
 	return reqs
 }

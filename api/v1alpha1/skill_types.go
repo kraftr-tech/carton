@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -44,6 +45,15 @@ type SkillSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
 	Versions []SkillVersion `json:"versions"`
+
+	// imagePullSecrets lists kubernetes.io/dockerconfigjson Secrets in the same namespace
+	// holding credentials for this Skill's registry. Each Secret must carry the label
+	// mcp.kraftr.tech/skill-pull-secret=true. When set, carton-operator only mounts a
+	// version whose registry is covered by one of these Secrets, and adds them to the
+	// imagePullSecrets of every SkillCatalog Deployment that mounts this Skill.
+	// +optional
+	// +kubebuilder:validation:MaxItems=8
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 }
 
 // +kubebuilder:object:root=true

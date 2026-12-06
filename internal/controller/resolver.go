@@ -24,6 +24,8 @@ import (
 	"encoding/hex"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
+
 	v1alpha1 "github.com/kraftr-tech/carton/api/v1alpha1"
 )
 
@@ -43,6 +45,8 @@ type ResolvedSkill struct {
 	SourceBinding  string
 	ImageReference string
 	MountPath      string
+	// PullSecrets are the Skill.spec.imagePullSecrets names to add to the pod.
+	PullSecrets []string
 }
 
 // ConflictDetail records a SkillBinding whose requested version conflicted with
@@ -62,6 +66,15 @@ type OverflowDetail struct {
 	SkillName   string
 }
 
+// CredentialIssue records a SkillBinding skipped because its Skill declares
+// imagePullSecrets that do not cover the selected version's registry.
+type CredentialIssue struct {
+	BindingName string
+	SkillName   string
+	Version     string
+	Message     string
+}
+
 // ResolutionResult holds the deterministic outcome of resolving all namespace
 // SkillBindings targeting a single SkillCatalog.
 type ResolutionResult struct {
@@ -70,6 +83,10 @@ type ResolutionResult struct {
 	Overflowed      []OverflowDetail
 	MissingSkills   []string
 	MissingVersions []string
+	// CredentialIssues lists bindings rejected by CheckSkillPullCredentials.
+	// They are excluded before conflict and capacity checks, so they neither
+	// claim the Skill nor consume a maxSkills slot.
+	CredentialIssues []CredentialIssue
 }
 
 // VolumeNameForSkill returns a deterministic, collision-free DNS-1123 label
@@ -81,13 +98,15 @@ func VolumeNameForSkill(crName string) string {
 }
 
 // ResolveForCatalog deterministically resolves all SkillBindings targeting
-// catalog against skillsByName using only spec fields. Matching bindings are
+// catalog against skillsByName using only spec fields and the opted-in pull
+// Secrets in secretsByName. Matching bindings are
 // processed in (creationTimestamp, metadata.name) order and Accepted skills are
 // returned sorted lexicographically by SkillName.
 func ResolveForCatalog(
 	catalog *v1alpha1.SkillCatalog,
 	bindings []v1alpha1.SkillBinding,
 	skillsByName map[string]*v1alpha1.Skill,
+	secretsByName map[string]*corev1.Secret,
 ) ResolutionResult {
 	var res ResolutionResult
 	if catalog == nil {
@@ -135,6 +154,16 @@ func ResolveForCatalog(
 			continue
 		}
 
+		if err := CheckSkillPullCredentials(skill, imageRef, secretsByName); err != nil {
+			res.CredentialIssues = append(res.CredentialIssues, CredentialIssue{
+				BindingName: b.Name,
+				SkillName:   skillName,
+				Version:     version,
+				Message:     err.Error(),
+			})
+			continue
+		}
+
 		if existing, exists := acceptedBySkill[skillName]; exists {
 			if existing.Version == version {
 				// Idempotent union: keep earliest SourceBinding.
@@ -164,6 +193,7 @@ func ResolveForCatalog(
 			SourceBinding:  b.Name,
 			ImageReference: imageRef,
 			MountPath:      skillsMountPrefix + skillName,
+			PullSecrets:    pullSecretNames(skill),
 		}
 	}
 
@@ -181,6 +211,47 @@ func ResolveForCatalog(
 	slices.Sort(res.MissingVersions)
 
 	return res
+}
+
+func pullSecretNames(skill *v1alpha1.Skill) []string {
+	if len(skill.Spec.ImagePullSecrets) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(skill.Spec.ImagePullSecrets))
+	for _, ref := range skill.Spec.ImagePullSecrets {
+		names = append(names, ref.Name)
+	}
+	return names
+}
+
+// PodPullSecrets returns the deterministic pod imagePullSecrets for a catalog:
+// the SkillCatalog's own Secrets in declared order, followed by the sorted,
+// de-duplicated Secrets of every accepted Skill.
+func PodPullSecrets(catalog *v1alpha1.SkillCatalog, accepted []ResolvedSkill) []corev1.LocalObjectReference {
+	seen := make(map[string]struct{})
+	var out []corev1.LocalObjectReference
+	for _, ref := range catalog.Spec.ImagePullSecrets {
+		if _, ok := seen[ref.Name]; ok {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		out = append(out, corev1.LocalObjectReference{Name: ref.Name})
+	}
+	var fromSkills []string
+	for _, s := range accepted {
+		for _, name := range s.PullSecrets {
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			fromSkills = append(fromSkills, name)
+		}
+	}
+	slices.Sort(fromSkills)
+	for _, name := range fromSkills {
+		out = append(out, corev1.LocalObjectReference{Name: name})
+	}
+	return out
 }
 
 func bindingTargetsCatalog(b *v1alpha1.SkillBinding, catalogName string) bool {

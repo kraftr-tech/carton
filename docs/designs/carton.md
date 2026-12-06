@@ -161,12 +161,15 @@ spec:
       image: ghcr.io/acme/skills/sql-review@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
     - version: 1.1.0
       image: ghcr.io/acme/skills/sql-review@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a
+  imagePullSecrets:             # Optional: credentials for this Skill's registry
+    - name: ghcr-acme-skills    # dockerconfigjson Secret labeled mcp.kraftr.tech/skill-pull-secret=true
 ```
 
 *   **OpenAPI & CEL Guarantees Without Webhooks**:
     *   `versions` is a map-keyed list (`version` unique, 1 to 50 items) with constrained version characters (compatible with `--field-selector`) and OpenAPI digest validation enforcing `@sha256:<64 hex>` (disallowing mutable tags and whitespace).
     *   A CRD CEL transition rule forbids changing `image` for an existing `version` key in a single update. Removing any version entry is allowed in v1 so publishers can prune unused versions; any referencing binding transitions to `VersionNotFound` and the target catalog marks `Degraded=True` (`UnresolvedBindings`) (see [Risks & Limits](#risks--limits) for the v1 two-step remove-then-re-add caveat).
     *   Because all images are digest-pinned, the operator always configures `pullPolicy: IfNotPresent` on generated OCI Image Volumes; `Skill` exposes no mutable `imagePullPolicy` field.
+*   **Registry Credentials Follow the Skill**: The registry is a property of the published `Skill`, not of the catalog serving it, so `Skill.spec.imagePullSecrets` (max `8`) names the `kubernetes.io/dockerconfigjson` Secrets that cover its images. See [Skill Registry Credentials](#skill-registry-credentials).
 *   **Unidirectional State**: `Skill` never tracks referencing `SkillCatalog` or `SkillBinding` objects, avoiding bidirectional write contention.
 *   **`kubectl` Printer Columns**: `AGE` (no status columns in MVP v1).
 
@@ -260,12 +263,14 @@ The Go operator runs **two** reconcilers under a single `controller-runtime` Man
     1.  Skips bindings whose `Skill` or `skillRef.version` is missing (`SkillNotFound` / `VersionNotFound`), recording them so `SkillCatalog.status` reports `Degraded=True` (`Reason: UnresolvedBindings`, lowest precedence after `MaxSkillsExceeded`) and emits a `Warning` Event.
     2.  Deduplicates identical `(skillRef.name, skillRef.version)` pairs idempotently, recording the earliest winning `sourceBinding` name.
     3.  **Pre-Mount `VersionConflict` Detection**: Retains the first-ordered version for a `skillRef.name`, ignores conflicting later versions, marks `Degraded=True` (`Reason: VersionConflict`), and emits a `Warning` Event.
-    4.  **Deterministic `maxSkills` Cap**: Stops accepting distinct skills once `SkillCatalog.spec.maxSkills` is reached, marking `Degraded=True` (`Reason: MaxSkillsExceeded`) and emitting a `Warning` Event.
+    4.  **Pull Credential Gate**: Before conflict and capacity checks, skips a binding whose `Skill` declares `imagePullSecrets` that do not cover the selected version's registry (see [Skill Registry Credentials](#skill-registry-credentials)), marking `Degraded=True` (`Reason: MissingPullCredentials`). A gated binding neither claims the Skill name nor consumes a `maxSkills` slot.
+    5.  **Deterministic `maxSkills` Cap**: Stops accepting distinct skills once `SkillCatalog.spec.maxSkills` is reached, marking `Degraded=True` (`Reason: MaxSkillsExceeded`) and emitting a `Warning` Event.
 *   **Deterministic Volume Injection**: Sorts accepted skills lexicographically by `Skill.metadata.name` before building `Deployment` volumes and mounts to prevent spurious PodSpec diffs. Each accepted `(skill, version)` maps to a collision-free 63-char DNS-1123 label volume name, a read-only OCI Image Volume with `IfNotPresent`, and container mount `/skills/<skill.Name>`.
 *   **Rollout Safety & Status Conditions**:
     *   The reconciled `Deployment` uses `maxUnavailable: 0, maxSurge: 1` with `progressDeadlineSeconds: 120` so an unpullable image or quarantined surge pod does not terminate existing healthy replicas and surfaces `ProgressDeadlineExceeded` within 2 minutes.
     *   `Ready` reports `True` (`Available`) only when `desired > 0`, Deployment `observedGeneration` matches `generation`, `updatedReplicas == desired`, and `readyReplicas >= desired`; `replicas: 0` reports `Ready=True` (`ScaledToZero`); otherwise `Ready=False` (`Progressing`).
-    *   `Degraded` uses deterministic precedence (`RolloutStalled` > `VersionConflict` > `MaxSkillsExceeded` > `UnresolvedBindings`) with an aggregated message; otherwise `False` (`Nominal`).
+    *   `Degraded` uses deterministic precedence (`RolloutStalled` > `VersionConflict` > `MaxSkillsExceeded` > `UnresolvedBindings` > `MissingPullCredentials`) with an aggregated message; otherwise `False` (`Nominal`).
+*   **Pod Pull Secrets**: The pod's `imagePullSecrets` are `SkillCatalog.spec.imagePullSecrets` in declared order followed by the sorted, de-duplicated `Skill.spec.imagePullSecrets` of every accepted skill.
 *   **Ownership & Deletion Safety**: Sets controller `OwnerReference` and `app.kubernetes.io/managed-by: carton-operator` on the generated `Deployment` and `ClusterIP` `Service` (port `8080` only—admin port `9090` is never added to the `Service`). No custom finalizers are used in v1, avoiding operator finalizer deadlocks on uninstall or rollback.
 *   **Control-Plane vs. Runtime Quarantine Boundary**: `SkillCatalog.status.boundSkills` and `SkillBinding.status` (`Bound`) reflect desired Deployment mount projection only; the operator never polls pods over HTTP. Runtime skill quarantine fails `/readyz` on the surge pod, halting rollout and surfacing via `RolloutStalled` plus pod startup logs and Prometheus gauges.
 
@@ -275,12 +280,29 @@ The Go operator runs **two** reconcilers under a single `controller-runtime` Man
 *   **Per-Target Projection**: For each target in `spec.catalogRefs`, evaluates in order:
     1.  `Skill` missing -> `SkillNotFound`.
     2.  `skillRef.version` absent from `Skill.spec.versions` -> `VersionNotFound`.
-    3.  `SkillCatalog` missing -> `CatalogNotFound`.
-    4.  `SkillCatalog.status.boundSkills` matches `name` and `version` -> `Bound`.
-    5.  `SkillCatalog.status.boundSkills` matches `name` at a different `version` with `sourceBinding != binding.Name` -> `VersionConflict` citing `sourceBinding`; if `sourceBinding == binding.Name`, -> `Pending` (avoids transient self-conflict during CUJ 3 in-place upgrades).
-    6.  `SkillCatalog.status.boundSkillCount >= maxSkills` without `name` -> `MaxSkillsExceeded`.
-    7.  Otherwise -> `Pending` until `SkillCatalogReconciler` converges.
+    3.  `Skill.spec.imagePullSecrets` set but none covers the version's registry -> `MissingPullCredentials`.
+    4.  `SkillCatalog` missing -> `CatalogNotFound`.
+    5.  `SkillCatalog.status.boundSkills` matches `name` and `version` -> `Bound`.
+    6.  `SkillCatalog.status.boundSkills` matches `name` at a different `version` with `sourceBinding != binding.Name` -> `VersionConflict` citing `sourceBinding`; if `sourceBinding == binding.Name`, -> `Pending` (avoids transient self-conflict during CUJ 3 in-place upgrades).
+    7.  `SkillCatalog.status.boundSkillCount >= maxSkills` without `name` -> `MaxSkillsExceeded`.
+    8.  Otherwise -> `Pending` until `SkillCatalogReconciler` converges.
 *   **Status & Events**: Updates `status.boundTargets`, aggregate `Ready` condition, and emits `events.k8s.io/v1` Events when a target's state, reason, or message changes (suppressing `Pending`).
+
+#### C. Skill Registry Credentials
+
+Kubelet pulls skill images (OCI Image Volumes) with the pod's `imagePullSecrets`; neither the operator nor `carton-server` contacts a registry. Credentials therefore must reach the pod spec, and the design question is who declares them.
+
+*   **Problem with catalog-only credentials**: With credentials only on `SkillCatalog.spec.imagePullSecrets`, a catalog must hold credentials for every registry any future `SkillBinding` may bind to it, although the registry is chosen by the `Skill` publisher. An uncovered binding is only discovered as `ImagePullBackOff`, attributed to the Deployment rather than to the binding, and the `maxUnavailable: 0` rollout then blocks every later change to that catalog.
+*   **Decision**: Credentials follow the `Skill`:
+    1.  `Skill.spec.imagePullSecrets` names `kubernetes.io/dockerconfigjson` Secrets in the same namespace. The pod receives the catalog's Secrets followed by the Secrets of every accepted Skill. `SkillCatalog.spec.imagePullSecrets` remains for the server image and for credentials shared by a whole catalog.
+    2.  **Opt-in label (confused-deputy guard)**: A Secret is honored only when labeled `mcp.kraftr.tech/skill-pull-secret=true`. Without it, a `Skill` publisher who cannot read a namespace Secret could still make kubelet use it to pull a private image and then read that image's files over MCP. Labeling requires `update` on Secrets, which the Skill publisher persona does not hold. The operator's Secret informer is restricted to this label.
+    3.  **Pre-mount credential gate**: When a `Skill` declares `imagePullSecrets`, the operator parses them and requires at least one auths key to match the selected version's registry, following kubelet matching rules (scheme ignored, `*` matches one DNS label, port must match, key path must prefix the repository path, Docker Hub aliases normalized). Otherwise the binding is excluded from the pod, reported as `MissingPullCredentials` on the `SkillBinding` and as `Degraded=True` on the catalog, and the rest of the catalog keeps rolling out. Secret changes re-trigger reconciliation.
+*   **Accepted limits**:
+    *   A `Skill` without `imagePullSecrets` is not checked: its image may be public or covered by catalog- or node-level credentials (kubelet credential providers, workload identity), which the operator cannot observe. Such a Skill can still stall a rollout with `ImagePullBackOff`.
+    *   The gate checks that a credential *exists* for the registry, not that it is valid: an expired token or missing repository permission still fails at pull time.
+    *   The operator gains cluster-wide `get/list/watch` on Secrets (only labeled Secrets are cached).
+    *   Pod pull secrets are pod-wide: a Skill's Secret is also available to kubelet when pulling other images of the same pod. Restricting which registries a Skill may reference stays the job of a `ValidatingAdmissionPolicy` (see [Production Exposure & Hardening](../../README.md#production-exposure--hardening)).
+*   **Alternatives considered**: Node-level credentials only (removes the coupling but only for clusters whose nodes the platform team controls); a per-version Secret list (more precise, but versions of one Skill normally share a registry); an operator-wide Secret allowlist flag (coarser than a per-Secret label and requires operator redeploys).
 
 ### 4. Common Go MCP Server Architecture (`cmd/server`)
 
@@ -430,7 +452,7 @@ Built on `github.com/modelcontextprotocol/go-sdk` using typed custom method hand
     *   **Mitigation**: Document exact pre-install cluster/CRI version verification commands in `README.md` so unsupported clusters fail fast before deploying catalogs.
 *   **`ImagePullBackOff` All-or-Nothing Blast Radius**:
     *   **Risk / Limit**: Kubelet mounts all `volumes[].image` entries before starting `carton-server`. One unpullable digest (deleted/GC'd image, expired `imagePullSecret`, registry outage or 429) stalls new pods in `ImagePullBackOff`, blocking node drains or cold scale-ups.
-    *   **Mitigation**: `maxUnavailable: 0` and `pullPolicy: IfNotPresent` preserve existing running replicas during rollouts and cached restarts; `progressDeadlineSeconds: 120` surfaces `RolloutStalled` within 2 minutes, and operators remove or fix the offending `SkillBinding` via the triage runbook.
+    *   **Mitigation**: The [pull credential gate](#skill-registry-credentials) keeps a Skill whose declared Secrets do not cover its registry out of the pod spec entirely. `maxUnavailable: 0` and `pullPolicy: IfNotPresent` preserve existing running replicas during rollouts and cached restarts; `progressDeadlineSeconds: 120` surfaces `RolloutStalled` within 2 minutes, and operators remove or fix the offending `SkillBinding` via the triage runbook.
 *   **Strict `/readyz` Cold-Start & Head-of-Line Rollout Limit**:
     *   **Risk / Limit**: Under strict `/readyz` (`quarantinedSkills == 0`), a brand-new `SkillCatalog` (with zero prior healthy replicas) containing one invalid or colliding skill stays unready, and an existing catalog's subsequent valid binding changes queue behind `RolloutStalled`.
     *   **Mitigation**: Surge pods remain alive (no `startupProbe`) with `/metrics` (`carton_skills_quarantined`) and structured `ERROR` startup logs identifying the exact quarantined mount directory and rule violated so operators can unbind or fix it quickly.
@@ -684,11 +706,12 @@ Implementation is partitioned into four incremental phases inside a single Go mo
     *   **Projection (no `ResolveForCatalog` call)**: Sort `catalogStatuses` by `catalogRef.Name` and evaluate each target in order:
         1.  `Skill` missing -> `SkillNotFound` (`MissingSkill`).
         2.  `version` absent -> `VersionNotFound` (`MissingVersion`).
-        3.  `SkillCatalog` missing -> `CatalogNotFound` (`MissingCatalog`).
-        4.  `boundSkills` matches `name` + `version` -> `Bound` (`Mounted`).
-        5.  `boundSkills` matches `name` at different `version`: if `entry.SourceBinding != binding.Name` -> `VersionConflict` (`ConflictingVersionBound`, citing `sourceBinding`); if `entry.SourceBinding == binding.Name` -> `Pending` (`AwaitingCatalogReconcile`).
-        6.  `boundSkillCount >= maxSkills` (defaulting nil `catalog.Spec.MaxSkills` to `DefaultMaxSkills`) without `name` -> `MaxSkillsExceeded` (`CatalogCapacityReached`).
-        7.  Otherwise -> `Pending` (`AwaitingCatalogReconcile`).
+        3.  `Skill.spec.imagePullSecrets` set but none covers the version's registry -> `MissingPullCredentials` (`PullSecretMismatch`).
+        4.  `SkillCatalog` missing -> `CatalogNotFound` (`MissingCatalog`).
+        5.  `boundSkills` matches `name` + `version` -> `Bound` (`Mounted`).
+        6.  `boundSkills` matches `name` at different `version`: if `entry.SourceBinding != binding.Name` -> `VersionConflict` (`ConflictingVersionBound`, citing `sourceBinding`); if `entry.SourceBinding == binding.Name` -> `Pending` (`AwaitingCatalogReconcile`).
+        7.  `boundSkillCount >= maxSkills` (defaulting nil `catalog.Spec.MaxSkills` to `DefaultMaxSkills`) without `name` -> `MaxSkillsExceeded` (`CatalogCapacityReached`).
+        8.  Otherwise -> `Pending` (`AwaitingCatalogReconcile`).
     *   **Status & Events**: Clone `newStatus := binding.Status.DeepCopy()`, update `Conditions` via `apimeta.SetStatusCondition`, set `observedGeneration`, `boundTargets` (`"<bound>/<total>"`), and `Ready` precedence (`bound == total` -> `True/AllBound`; else if `bound > 0` -> `False/PartialBinding`; else if any target `Pending` -> `False/Pending`; else -> `False/Unbound`). Update status only on `!apiequality.Semantic.DeepEqual(oldStatus, newStatus)`. Diff `oldStatus.CatalogStatuses` vs. `newStatus.CatalogStatuses` by target `Name`, emitting `events.k8s.io/v1` `Eventf(binding, nil, eventType, reason, "Bind", "%s", msg)` (`Normal` on `Bound`, `Warning` on error states; suppressing `Pending`) only when a target's `(State, Reason, Message)` changes.
 
 #### 24. `internal/controller/suite_test.go` (`Create`, `//go:build integration`)

@@ -28,7 +28,7 @@ Carton replaces ad-hoc workstation skill syncing with declarative Kubernetes gov
 
 ## Global Side Effects
 
-- **Kubernetes API & Events (`api/v1alpha1`, `cmd/operator`, `internal/controller`)**: `api/v1alpha1` `init()` registers `Skill`, `SkillBinding`, and `SkillCatalog` on `SchemeBuilder`; `carton-operator` reads CRDs, creates/updates owned `apps/v1.Deployment` and `core/v1.Service` objects, updates `SkillBinding.status` and `SkillCatalog.status`, emits `Normal`/`Warning` Kubernetes events, and exposes operator metrics (`:8080`) and health probes (`:8081`).
+- **Kubernetes API & Events (`api/v1alpha1`, `cmd/operator`, `internal/controller`)**: `api/v1alpha1` `init()` registers `Skill`, `SkillBinding`, and `SkillCatalog` on `SchemeBuilder`; `carton-operator` reads CRDs and Secrets labeled `mcp.kraftr.tech/skill-pull-secret=true`, creates/updates owned `apps/v1.Deployment` and `core/v1.Service` objects, updates `SkillBinding.status` and `SkillCatalog.status`, emits `Normal`/`Warning` Kubernetes events, and exposes operator metrics (`:8080`) and health probes (`:8081`).
 - **Filesystem & Open Handles (`internal/skills`, `cmd/server`)**: `skills.init()` registers MIME extension types; `skills.LoadDir` traverses `--skills-dir` and retains open `*os.Root` directory handles for healthy skills until `Catalog.Close()`.
 - **Network Sockets, Logs & Telemetry (`cmd/server`, `internal/httpserver`, `internal/mcpserver`)**: `carton-server` binds TCP sockets on `--admin-addr` (`:9090`) and `--mcp-addr` (`:8080`), emits structured JSON `slog` logs to `stdout`, and mutates Prometheus metrics (`mcp_requests_total`, `mcp_request_duration_seconds`, `http_response_bytes`, `carton_skills_loaded`, `carton_skills_quarantined`) on a dedicated `prometheus.Registry`.
 - **Sample Script Output (`examples/skills/hello-carton/scripts`)**: `greet.sh` writes greeting output to `stdout`.
@@ -80,6 +80,36 @@ docker build -t ghcr.io/acme/skills/hello-carton:1.0.0 -f Dockerfile.skill examp
 docker push ghcr.io/acme/skills/hello-carton:1.0.0
 docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/acme/skills/hello-carton:1.0.0
 ```
+
+### Private Skill Registries
+
+Kubelet pulls skill images with the catalog pod's `imagePullSecrets`; neither `carton-operator` nor `carton-server` contacts the registry. Declare credentials on the `Skill` that needs them, so a catalog never has to know where its skills come from:
+
+```bash
+kubectl -n platform-skills create secret docker-registry ghcr-acme-skills \
+  --docker-server=ghcr.io --docker-username=<user> --docker-password=<token>
+# Opt the Secret in for Skill pulls (required).
+kubectl -n platform-skills label secret ghcr-acme-skills mcp.kraftr.tech/skill-pull-secret=true
+```
+
+```yaml
+apiVersion: mcp.kraftr.tech/v1alpha1
+kind: Skill
+metadata:
+  name: sql-review
+  namespace: platform-skills
+spec:
+  imagePullSecrets:
+    - name: ghcr-acme-skills
+  versions:
+    - version: 1.0.0
+      image: ghcr.io/acme/skills/sql-review@sha256:...
+```
+
+- **Projection**: every `SkillCatalog` mounting the Skill adds its Secrets to the pod's `imagePullSecrets`, after the catalog's own `spec.imagePullSecrets` (still used for the server image and for credentials shared by the whole catalog).
+- **Opt-in label**: only `kubernetes.io/dockerconfigjson` Secrets labeled `mcp.kraftr.tech/skill-pull-secret=true` are honored. This stops a Skill publisher from borrowing namespace credentials they cannot read to pull, and then read over MCP, a private image. Labeling needs `update` on Secrets, which `carton-skill-editor-role` does not grant.
+- **Credential gate**: when a Skill declares `imagePullSecrets`, the operator mounts a version only if one of the Secrets has an `auths` entry matching its registry (kubelet rules: `*` matches one DNS label, ports must match, a key path must prefix the repository). Otherwise the `SkillBinding` reports `MissingPullCredentials`, the catalog reports `Degraded=True` (`MissingPullCredentials`), and the rest of the catalog keeps rolling out. Fixing or labeling the Secret re-admits the Skill automatically.
+- **Limits**: a Skill without `imagePullSecrets` is not checked (public images and node-level credentials such as kubelet credential providers or workload identity remain supported), and the gate cannot detect an expired or under-privileged token. The operator holds cluster-wide `get/list/watch` on Secrets but only caches labeled ones.
 
 ### Local Development Toolchain
 
@@ -242,8 +272,9 @@ spec:
 | :--- | :--- | :--- |
 | **Skill missing from `skills/list`** | `kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name=<skill>`<br>`kubectl get skillcatalog <cat> -n platform-skills -o jsonpath='{.status.boundSkills}'`<br>`kubectl logs -n platform-skills -l app.kubernetes.io/instance=<cat> \| grep 'skill loaded'` | Confirm the `SkillBinding` targets `<cat>`, check `SkillCatalog.status.boundSkills`, and verify `mount_name` -> `skill_name` mapping in startup logs (`frontmatter.name` defines the `skill://` URI authority, not `Skill.metadata.name`). |
 | **Quarantined skill / `RolloutStalled`** | `kubectl describe skillcatalog <cat> -n platform-skills`<br>`kubectl logs -n platform-skills -l app.kubernetes.io/instance=<cat> --tail=200 \| grep 'skill quarantined'`<br>Pod admin metrics: `carton_skills_quarantined{reason}` (`invalid_skill`, `limit_exceeded`, `name_collision`, `io_error`) and `/readyz` (`503`) | Surge pod stays alive (no `startupProbe`) with `/readyz=503` while existing healthy replicas keep serving (`maxUnavailable: 0`). Inspect `mount_name`, `reason`, `sub_reason`, and `detail` in `ERROR` logs, then fix the malformed/colliding OCI image or unbind the offending `SkillBinding`. |
-| **`ImagePullBackOff` / `RolloutStalled`** | `kubectl describe pod -n platform-skills -l app.kubernetes.io/instance=<cat>`<br>`kubectl get events -n platform-skills --sort-by=.lastTimestamp` | Kubelet could not pull one or more digest-pinned `volumes[].image` entries. Verify the digest exists in the registry, node CRI supports KEP-4639 (`containerd >= 2.1` / `CRI-O >= 1.31`), and `SkillCatalog.spec.imagePullSecrets` is present in the same namespace. |
+| **`ImagePullBackOff` / `RolloutStalled`** | `kubectl describe pod -n platform-skills -l app.kubernetes.io/instance=<cat>`<br>`kubectl get events -n platform-skills --sort-by=.lastTimestamp` | Kubelet could not pull one or more digest-pinned `volumes[].image` entries. Verify the digest exists in the registry, node CRI supports KEP-4639 (`containerd >= 2.1` / `CRI-O >= 1.31`), and the registry's credentials are present in the same namespace, on the `Skill` (`spec.imagePullSecrets`, opted-in Secret) or the `SkillCatalog` (`spec.imagePullSecrets`). An existing but expired or under-privileged Secret passes the operator's credential gate and only fails here. |
 | **`VersionConflict`** | `kubectl describe skillbinding <name> -n platform-skills`<br>`kubectl describe skillcatalog <cat> -n platform-skills` | Two `SkillBinding`s bind different versions of the same `Skill` to one catalog. `SkillBinding.status.catalogStatuses[].message` names the winning `sourceBinding` (earliest `(creationTimestamp, name)`). Align both bindings on one version or delete the losing binding. |
+| **`MissingPullCredentials`** | `kubectl describe skillbinding <name> -n platform-skills`<br>`kubectl get skill <skill> -n platform-skills -o jsonpath='{.spec.imagePullSecrets}'`<br>`kubectl get secrets -n platform-skills -l mcp.kraftr.tech/skill-pull-secret=true` | The Skill declares `imagePullSecrets`, but none is an opted-in `kubernetes.io/dockerconfigjson` Secret with credentials for its registry. The binding message names each missing, unlabeled, mistyped, or malformed Secret. Create, label (`mcp.kraftr.tech/skill-pull-secret=true`), or fix the Secret; see [Private Skill Registries](#private-skill-registries). |
 | **`SkillNotFound` / `VersionNotFound` / `UnresolvedBindings`** | `kubectl describe skillbinding <name> -n platform-skills`<br>`kubectl get skill <skill> -n platform-skills -o yaml` | The referenced `Skill` CR or version entry in `Skill.spec.versions[]` is missing (for example, pruned while still bound). Restore the missing `Skill`/version or update/delete the referencing `SkillBinding`. |
 | **`MaxSkillsExceeded`** | `kubectl get skillcatalog <cat> -n platform-skills -o jsonpath='{.spec.maxSkills} {.status.boundSkillCount}'`<br>`kubectl describe skillbinding <name> -n platform-skills` | Unique bound skills reached `SkillCatalog.spec.maxSkills` (default `25`, max `50`). Raise `spec.maxSkills` (up to `50`) or remove unused `SkillBinding`s. |
 

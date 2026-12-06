@@ -121,6 +121,11 @@ func newManager(restCfg *rest.Config, cfg config, scheme *runtime.Scheme) (ctrl.
 		controller.ManagedByLabel: controller.ManagedByValue,
 	})
 
+	// Only Secrets explicitly opted in for Skill pulls are cached.
+	pullSecretSelector := labels.SelectorFromSet(labels.Set{
+		controller.SkillPullSecretLabel: controller.SkillPullSecretLabelValue,
+	})
+
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: cfg.metricsBindAddress},
@@ -131,6 +136,7 @@ func newManager(restCfg *rest.Config, cfg config, scheme *runtime.Scheme) (ctrl.
 			ByObject: map[client.Object]cache.ByObject{
 				&appsv1.Deployment{}: {Label: managedSelector},
 				&corev1.Service{}:    {Label: managedSelector},
+				&corev1.Secret{}:     {Label: pullSecretSelector},
 			},
 		},
 	})

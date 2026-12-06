@@ -1,7 +1,7 @@
 # carton-operator (`cmd/operator`)
 
 ## Overview
-`carton-operator` is the Kubernetes operator entrypoint binary (`package main`) that configures and runs a `sigs.k8s.io/controller-runtime` manager for `SkillCatalog` and `SkillBinding` resources in `mcp.kraftr.tech/v1alpha1`. It wires CLI flag validation, JSON structured logging to `stdout`, Kubernetes `client-go` and `mcpv1alpha1` runtime schemes, label-filtered `Deployment` and `Service` caches, optional leader election, metrics/health probe servers, and the `SkillCatalogReconciler` and `SkillBindingReconciler` controllers.
+`carton-operator` is the Kubernetes operator entrypoint binary (`package main`) that configures and runs a `sigs.k8s.io/controller-runtime` manager for `SkillCatalog` and `SkillBinding` resources in `mcp.kraftr.tech/v1alpha1`. It wires CLI flag validation, JSON structured logging to `stdout`, Kubernetes `client-go` and `mcpv1alpha1` runtime schemes, label-filtered `Deployment`, `Service`, and `Secret` caches, optional leader election, metrics/health probe servers, and the `SkillCatalogReconciler` and `SkillBindingReconciler` controllers.
 
 ## Interface
 - **CLI Flags** (`FlagSet` `"carton-operator"`, parsed by `parseFlags` in `main.go`):
@@ -29,7 +29,7 @@
 - `run` returns `exitUsage` (`2`) on any `parseFlags` error and suppresses the `"carton-operator: ..."` `stderr` line only when `errors.Is(err, flag.ErrHelp)` (`[main.go:run]`, `[main.go:exitUsage]`).
 - `run` returns `exitError` (`1`) if `newScheme`, `getConfig`, `newManager`, or `mgr.Start(ctx)` fails, and returns `exitOK` (`0`) only when `mgr.Start(ctx)` returns `nil` (`[main.go:run]`, `[main.go:exitError]`, `[main.go:exitOK]`).
 - `newScheme` requires both `clientgoscheme.AddToScheme` and `mcpv1alpha1.AddToScheme` to succeed (`[main.go:newScheme]`).
-- `newManager` restricts the controller-runtime cache for `*appsv1.Deployment` and `*corev1.Service` to objects matching `controller.ManagedByLabel == controller.ManagedByValue` (`[main.go:newManager]`).
+- `newManager` restricts the controller-runtime cache for `*appsv1.Deployment` and `*corev1.Service` to objects matching `controller.ManagedByLabel == controller.ManagedByValue`, and the `*corev1.Secret` cache to objects matching `controller.SkillPullSecretLabel == controller.SkillPullSecretLabelValue` (`[main.go:newManager]`).
 - `newManager` fixes `LeaderElectionID` to `"carton.mcp.kraftr.tech"` and the event recorder ID to `"carton-operator"`, and fails if `SkillCatalogReconciler`, `SkillBindingReconciler`, `healthz`, or `readyz` setup returns an error (`[main.go:leaderElectionID]`, `[main.go:eventRecorderID]`, `[main.go:newManager]`).
 
 ## Side Effects

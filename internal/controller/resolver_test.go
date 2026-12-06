@@ -60,7 +60,7 @@ func makeBinding(name, skillName, version string, created time.Time, catalogs ..
 }
 
 func TestResolveForCatalog_NilCatalog(t *testing.T) {
-	res := ResolveForCatalog(nil, nil, nil)
+	res := ResolveForCatalog(nil, nil, nil, nil)
 	if len(res.Accepted) != 0 || len(res.Conflicts) != 0 || len(res.Overflowed) != 0 {
 		t.Fatalf("expected empty result for nil catalog, got %+v", res)
 	}
@@ -82,7 +82,7 @@ func TestResolveForCatalog_IdempotentUnionAndFiltering(t *testing.T) {
 		makeBinding("b-earliest", "sql-review", "1.0.0", t0, "data-engineering", "analytics"),
 	}
 
-	res := ResolveForCatalog(catalog, bindings, skills)
+	res := ResolveForCatalog(catalog, bindings, skills, nil)
 	if len(res.Accepted) != 1 {
 		t.Fatalf("expected 1 accepted skill, got %d: %+v", len(res.Accepted), res.Accepted)
 	}
@@ -118,7 +118,7 @@ func TestResolveForCatalog_VersionConflictDeterministicOrder(t *testing.T) {
 		"reverse": {b3, b2, b1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			res := ResolveForCatalog(catalog, input, skills)
+			res := ResolveForCatalog(catalog, input, skills, nil)
 			if len(res.Accepted) != 1 {
 				t.Fatalf("expected 1 accepted skill, got %+v", res.Accepted)
 			}
@@ -156,7 +156,7 @@ func TestResolveForCatalog_MaxSkillsDefaultAndTieBreak(t *testing.T) {
 			bindings = append(bindings, makeBinding(fmt.Sprintf("bind-%02d", i), sName, "1.0.0", t0, "default-cap"))
 		}
 
-		res := ResolveForCatalog(catalog, bindings, skills)
+		res := ResolveForCatalog(catalog, bindings, skills, nil)
 		if len(res.Accepted) != DefaultMaxSkills {
 			t.Fatalf("expected %d accepted skills, got %d", DefaultMaxSkills, len(res.Accepted))
 		}
@@ -184,7 +184,7 @@ func TestResolveForCatalog_MaxSkillsDefaultAndTieBreak(t *testing.T) {
 			makeBinding("b-2", "alpha", "1.0.0", t0, "small-cap"),
 		}
 
-		res := ResolveForCatalog(catalog, bindings, skills)
+		res := ResolveForCatalog(catalog, bindings, skills, nil)
 		if len(res.Accepted) != 2 {
 			t.Fatalf("expected 2 accepted skills, got %+v", res.Accepted)
 		}
@@ -215,7 +215,7 @@ func TestResolveForCatalog_MissingSkillAndVersion(t *testing.T) {
 		makeBinding("b-ok", "present", "1.0.0", t0.Add(4*time.Second), "data-engineering"),
 	}
 
-	res := ResolveForCatalog(catalog, bindings, skills)
+	res := ResolveForCatalog(catalog, bindings, skills, nil)
 	if len(res.Accepted) != 1 || res.Accepted[0].SkillName != "present" {
 		t.Fatalf("expected present@1.0.0 accepted, got %+v", res.Accepted)
 	}

@@ -104,6 +104,9 @@ func TestMain(m *testing.M) {
 	managedSelector := labels.SelectorFromSet(labels.Set{
 		ManagedByLabel: ManagedByValue,
 	})
+	pullSecretSelector := labels.SelectorFromSet(labels.Set{
+		SkillPullSecretLabel: SkillPullSecretLabelValue,
+	})
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 testScheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
@@ -112,6 +115,7 @@ func TestMain(m *testing.M) {
 			ByObject: map[client.Object]cache.ByObject{
 				&appsv1.Deployment{}: {Label: managedSelector},
 				&corev1.Service{}:    {Label: managedSelector},
+				&corev1.Secret{}:     {Label: pullSecretSelector},
 			},
 		},
 	})
@@ -699,7 +703,7 @@ func TestSkillBindingUpgradeAndCatalogRefRemoval(t *testing.T) {
 	probed := bindingBeforeUpgrade.DeepCopy()
 	probed.Spec.SkillRef.Version = "1.1.0"
 	reconciler := &SkillBindingReconciler{Client: k8sClient, Scheme: testScheme}
-	cs, err := reconciler.evaluateTarget(ctx, probed, "cat-a", true, true)
+	cs, err := reconciler.evaluateTarget(ctx, probed, "cat-a", true, true, nil)
 	if err != nil {
 		t.Fatalf("evaluateTarget: %v", err)
 	}
@@ -1190,6 +1194,173 @@ func TestDegradedPrecedenceRolloutStalledAndDeletion(t *testing.T) {
 		var b v1alpha1.SkillBinding
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b1-primary"}, &b); !apierrors.IsNotFound(err) {
 			return fmt.Errorf("SkillBinding still exists: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestSkillPullSecretsProjectionAndCredentialGate(t *testing.T) {
+	ctx := context.Background()
+	ns := newTestNamespace(t)
+
+	pullSecret := func(name, registry string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				Labels:    map[string]string{SkillPullSecretLabel: SkillPullSecretLabelValue},
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{
+				corev1.DockerConfigJsonKey: []byte(`{"auths":{"` + registry + `":{"auth":"dXNlcjpwYXNz"}}}`),
+			},
+		}
+	}
+	mustCreate(t, pullSecret("ghcr-creds", "ghcr.io"))
+	mustCreate(t, pullSecret("wrong-creds", "quay.io"))
+
+	mustCreate(t, &v1alpha1.Skill{
+		ObjectMeta: metav1.ObjectMeta{Name: "sql-review", Namespace: ns},
+		Spec: v1alpha1.SkillSpec{
+			Versions:         []v1alpha1.SkillVersion{{Version: "1.0.0", Image: imgV1}},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: "ghcr-creds"}},
+		},
+	})
+	mustCreate(t, &v1alpha1.Skill{
+		ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: ns},
+		Spec: v1alpha1.SkillSpec{
+			Versions:         []v1alpha1.SkillVersion{{Version: "1.0.0", Image: imgV3}},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: "wrong-creds"}},
+		},
+	})
+	mustCreate(t, &v1alpha1.SkillCatalog{
+		ObjectMeta: metav1.ObjectMeta{Name: "cat", Namespace: ns},
+		Spec: v1alpha1.SkillCatalogSpec{
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: "catalog-creds"}},
+		},
+	})
+	for _, b := range []struct{ name, skill string }{{"b-sql", "sql-review"}, {"b-other", "other"}} {
+		mustCreate(t, &v1alpha1.SkillBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: b.name, Namespace: ns},
+			Spec: v1alpha1.SkillBindingSpec{
+				SkillRef:    v1alpha1.SkillReference{Name: b.skill, Version: "1.0.0"},
+				CatalogRefs: []v1alpha1.CatalogReference{{Name: "cat"}},
+			},
+		})
+	}
+
+	pullSecretNames := func(d *appsv1.Deployment) []string {
+		var names []string
+		for _, ref := range d.Spec.Template.Spec.ImagePullSecrets {
+			names = append(names, ref.Name)
+		}
+		return names
+	}
+
+	// The covered skill is mounted with its Secret; the uncovered one is gated
+	// out without blocking the catalog.
+	eventually(t, "credential gate excludes uncovered skill", func() error {
+		var d appsv1.Deployment
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat"}, &d); err != nil {
+			return err
+		}
+		if got := strings.Join(pullSecretNames(&d), ","); got != "catalog-creds,ghcr-creds" {
+			return fmt.Errorf("imagePullSecrets = %s", got)
+		}
+		if len(d.Spec.Template.Spec.Volumes) != 1 || d.Spec.Template.Spec.Volumes[0].Image.Reference != imgV1 {
+			return fmt.Errorf("volumes = %+v", d.Spec.Template.Spec.Volumes)
+		}
+
+		var cat v1alpha1.SkillCatalog
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat"}, &cat); err != nil {
+			return err
+		}
+		deg := apimeta.FindStatusCondition(cat.Status.Conditions, ConditionDegraded)
+		if deg == nil || deg.Status != metav1.ConditionTrue || deg.Reason != reasonMissingPullCreds ||
+			!strings.Contains(deg.Message, "other@1.0.0 from b-other") {
+			return fmt.Errorf("degraded = %+v", deg)
+		}
+
+		var b v1alpha1.SkillBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-other"}, &b); err != nil {
+			return err
+		}
+		if len(b.Status.CatalogStatuses) != 1 ||
+			b.Status.CatalogStatuses[0].State != StateMissingPullCredentials ||
+			b.Status.CatalogStatuses[0].Reason != reasonPullSecretMismatch ||
+			!strings.Contains(b.Status.CatalogStatuses[0].Message, "registry ghcr.io") {
+			return fmt.Errorf("b-other status = %+v", b.Status)
+		}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-sql"}, &b); err != nil {
+			return err
+		}
+		if len(b.Status.CatalogStatuses) != 1 || b.Status.CatalogStatuses[0].State != StateBound {
+			return fmt.Errorf("b-sql status = %+v", b.Status)
+		}
+		return nil
+	})
+
+	// Fixing the Secret alone (no Skill or binding change) must re-admit the skill.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var s corev1.Secret
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "wrong-creds"}, &s); err != nil {
+			return err
+		}
+		s.Data[corev1.DockerConfigJsonKey] = []byte(`{"auths":{"ghcr.io/acme":{"auth":"dXNlcjpwYXNz"}}}`)
+		return k8sClient.Update(ctx, &s)
+	}); err != nil {
+		t.Fatalf("update wrong-creds: %v", err)
+	}
+
+	eventually(t, "fixed Secret re-admits skill", func() error {
+		var d appsv1.Deployment
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat"}, &d); err != nil {
+			return err
+		}
+		if got := strings.Join(pullSecretNames(&d), ","); got != "catalog-creds,ghcr-creds,wrong-creds" {
+			return fmt.Errorf("imagePullSecrets = %s", got)
+		}
+		if len(d.Spec.Template.Spec.Volumes) != 2 {
+			return fmt.Errorf("volumes = %+v", d.Spec.Template.Spec.Volumes)
+		}
+		var b v1alpha1.SkillBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-other"}, &b); err != nil {
+			return err
+		}
+		if len(b.Status.CatalogStatuses) != 1 || b.Status.CatalogStatuses[0].State != StateBound {
+			return fmt.Errorf("b-other status = %+v", b.Status)
+		}
+		var cat v1alpha1.SkillCatalog
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat"}, &cat); err != nil {
+			return err
+		}
+		if deg := apimeta.FindStatusCondition(cat.Status.Conditions, ConditionDegraded); deg == nil || deg.Reason == reasonMissingPullCreds {
+			return fmt.Errorf("degraded = %+v", deg)
+		}
+		return nil
+	})
+
+	// Removing the opt-in label makes the Secret invisible to the operator.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var s corev1.Secret
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "ghcr-creds"}, &s); err != nil {
+			return err
+		}
+		delete(s.Labels, SkillPullSecretLabel)
+		return k8sClient.Update(ctx, &s)
+	}); err != nil {
+		t.Fatalf("unlabel ghcr-creds: %v", err)
+	}
+
+	eventually(t, "unlabeled Secret gates skill", func() error {
+		var b v1alpha1.SkillBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-sql"}, &b); err != nil {
+			return err
+		}
+		if len(b.Status.CatalogStatuses) != 1 ||
+			b.Status.CatalogStatuses[0].State != StateMissingPullCredentials ||
+			!strings.Contains(b.Status.CatalogStatuses[0].Message, "Secret ghcr-creds not found or not labeled") {
+			return fmt.Errorf("b-sql status = %+v", b.Status)
 		}
 		return nil
 	})

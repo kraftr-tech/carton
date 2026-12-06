@@ -13,7 +13,7 @@ Package `v1alpha1` defines the Kubernetes API schema and CustomResourceDefinitio
 
 ### Skill Types (`skill_types.go`)
 - `SkillVersion`: Struct `{ Version string; Image string }`
-- `SkillSpec`: Struct `{ Versions []SkillVersion }`
+- `SkillSpec`: Struct `{ Versions []SkillVersion; ImagePullSecrets []corev1.LocalObjectReference }`
 - `Skill`: Namespaced Kubernetes resource `{ metav1.TypeMeta; metav1.ObjectMeta; Spec SkillSpec }`
 - `SkillList`: List type `{ metav1.TypeMeta; metav1.ListMeta; Items []Skill }`
 
@@ -43,6 +43,7 @@ Package `v1alpha1` defines the Kubernetes API schema and CustomResourceDefinitio
 - **Skill Constraints (`skill_types.go`)**:
   - `Skill` is `Namespaced` and has no `/status` subresource in MVP v1 (prints `AGE` column).
   - `SkillSpec.Versions` uses `+listType=map` keyed by `version`, with `MinItems=1` and `MaxItems=50`.
+  - `SkillSpec.ImagePullSecrets` is optional with `MaxItems=8`.
   - `SkillVersion` enforces CEL immutability `self.image == oldSelf.image` ("Published skill versions cannot be mutated in place; create a new version instead").
   - `SkillVersion.Version` requires `MinLength=1`, `MaxLength=64`, and pattern `^[a-zA-Z0-9._+-]{1,64}$`.
   - `SkillVersion.Image` requires `MaxLength=512` and digest-pinned OCI reference pattern `^[^\s@]+@sha256:[a-f0-9]{64}$`.
@@ -51,7 +52,7 @@ Package `v1alpha1` defines the Kubernetes API schema and CustomResourceDefinitio
   - `SkillBindingSpec.SkillRef` enforces CEL immutability `self.name == oldSelf.name` ("skillRef.name is immutable").
   - `SkillReference.Name` and `CatalogReference.Name` require `MinLength=1`, `MaxLength=253`; `SkillReference.Version` requires `MinLength=1`, `MaxLength=64`, pattern `^[a-zA-Z0-9._+-]{1,64}$`.
   - `SkillBindingSpec.CatalogRefs` uses `+listType=map` keyed by `name`, with `MinItems=1` and `MaxItems=50`.
-  - `CatalogBindingStatus.State` is restricted to enum values `Bound`, `Pending`, `SkillNotFound`, `VersionNotFound`, `CatalogNotFound`, `VersionConflict`, and `MaxSkillsExceeded`.
+  - `CatalogBindingStatus.State` is restricted to enum values `Bound`, `Pending`, `SkillNotFound`, `VersionNotFound`, `CatalogNotFound`, `VersionConflict`, `MaxSkillsExceeded`, and `MissingPullCredentials`.
   - `SkillBindingStatus.Conditions` (`+listType=map`, `type`) and `SkillBindingStatus.CatalogStatuses` (`+listType=map`, `name`) are optional map-keyed lists.
 - **SkillCatalog Constraints (`skillcatalog_types.go`)**:
   - `SkillCatalog` is `Namespaced`, enables `+kubebuilder:subresource:status`, defaults `Spec` (`+optional`, `+kubebuilder:default={}`), and enforces CEL validation on `.metadata.name` matching RFC 1035 DNS label `^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$` (max 63 chars).
