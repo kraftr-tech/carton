@@ -24,7 +24,7 @@ internal/skills/        Startup skill directory scanner, validator, and quaranti
 ### Prerequisites
 
 - [`mise`](https://mise.jdx.dev/) (manages every pinned tool declared in `mise.toml` / `mise.lock`: Go `1.27.4`, `kubebuilder`, `kustomize`, `task`, `golangci-lint`, `kubectl`, `kind`, `controller-gen`, and `setup-envtest`)
-- Docker (or Colima / OrbStack) for building multi-arch container images and running local `kind` end-to-end checks
+- Docker (or Colima / OrbStack) for building multi-arch container images and running local `kind` end-to-end checks (see [docs/local-kind.md](docs/local-kind.md))
 
 ### Setup
 

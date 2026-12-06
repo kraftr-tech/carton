@@ -94,6 +94,8 @@ task run-server       # serve examples/skills: MCP on 127.0.0.1:8080/mcp, admin 
 claude mcp add --transport http carton-local http://127.0.0.1:8080/mcp
 ```
 
+To run the full stack (operator, `SkillCatalog` Deployment and OCI Image Volume skills) on a local cluster, follow [docs/local-kind.md](docs/local-kind.md).
+
 ## Build, Test & Deploy
 
 ### Codegen, Tests & Binaries
@@ -265,6 +267,7 @@ All four MVP v1 phases are implemented:
 ## Documentation
 
 - **Contributing Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Local Testing with kind**: [docs/local-kind.md](docs/local-kind.md)
 - **Architecture & Detailed Design**: [docs/designs/carton.md](docs/designs/carton.md)
 - **Predecessor Ideation Brief**: [docs/designs/concepts_brief.md](docs/designs/concepts_brief.md)
 
