@@ -24,6 +24,12 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: READY
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Progressing")].reason
+      name: PROGRESSING
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Degraded")].reason
+      name: HEALTH
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: AGE
       type: date

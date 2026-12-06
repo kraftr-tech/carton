@@ -205,13 +205,16 @@ status:
     - type: Ready
       status: "True"
       reason: Available
+    - type: Progressing
+      status: "False"
+      reason: Complete
     - type: Degraded
       status: "False"
       reason: Nominal
 ```
 
 *   **Bounded Spec Surface**: `SkillCatalog.spec` keeps MCP catalog semantics separate from Kubernetes Deployment fields and prevents catalog editors from executing arbitrary container images by keeping the server image and log level strictly on operator flags—exposing only `replicas`, `maxSkills`, `imagePullSecrets`, and optional `server.resources`.
-*   **`kubectl` Printer Columns**: `ENDPOINT`, `BOUND`, `READY`, `AGE`.
+*   **`kubectl` Printer Columns**: `ENDPOINT`, `BOUND`, `READY`, `PROGRESSING` (`Progressing` reason), `HEALTH` (`Degraded` reason: `Nominal` when healthy, otherwise the highest-precedence issue), `AGE`. `BOUND` counts the desired mount projection, so it changes as soon as a binding is edited; `PROGRESSING` tells whether pods already serve it.
 
 #### C. `SkillBinding`
 
@@ -269,6 +272,7 @@ The Go operator runs **two** reconcilers under a single `controller-runtime` Man
 *   **Rollout Safety & Status Conditions**:
     *   The reconciled `Deployment` uses `maxUnavailable: 0, maxSurge: 1` with `progressDeadlineSeconds: 120` so an unpullable image or quarantined surge pod does not terminate existing healthy replicas and surfaces `ProgressDeadlineExceeded` within 2 minutes.
     *   `Ready` reports `True` (`Available`) only when `desired > 0`, Deployment `observedGeneration` matches `generation`, `updatedReplicas == desired`, and `readyReplicas >= desired`; `replicas: 0` reports `Ready=True` (`ScaledToZero`); otherwise `Ready=False` (`Progressing`).
+    *   `Progressing` mirrors the Deployment rollout so an in-flight rollout is distinguishable from a settled one during the `progressDeadlineSeconds` window, before `RolloutStalled` is reported: `False` (`RolloutStalled`) when the Deployment reports `Progressing=False/ProgressDeadlineExceeded`; `True` (`RolloutInProgress`) while Deployment `observedGeneration < generation` or old/unavailable replicas remain; otherwise `False` (`Complete`, including `replicas: 0`).
     *   `Degraded` uses deterministic precedence (`RolloutStalled` > `VersionConflict` > `MaxSkillsExceeded` > `UnresolvedBindings` > `MissingPullCredentials`) with an aggregated message; otherwise `False` (`Nominal`).
 *   **Pod Pull Secrets**: The pod's `imagePullSecrets` are `SkillCatalog.spec.imagePullSecrets` in declared order followed by the sorted, de-duplicated `Skill.spec.imagePullSecrets` of every accepted skill.
 *   **Ownership & Deletion Safety**: Sets controller `OwnerReference` and `app.kubernetes.io/managed-by: carton-operator` on the generated `Deployment` and `ClusterIP` `Service` (port `8080` only—admin port `9090` is never added to the `Service`). No custom finalizers are used in v1, avoiding operator finalizer deadlocks on uninstall or rollback.
@@ -646,7 +650,7 @@ Implementation is partitioned into four incremental phases inside a single Go mo
     *   Root marker on `SkillCatalog`: `+kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$')",message="SkillCatalog name must be an RFC 1035 DNS label (max 63 chars)"` and `+kubebuilder:subresource:status`. Keep `SkillCatalog.Spec` optional with `+kubebuilder:default={}`.
     *   `SkillCatalogSpec`: `Replicas *int32` (default `1`, min `0`), `MaxSkills *int32` (default `25`, min `1`, max `50`), `ImagePullSecrets []corev1.LocalObjectReference`, `Server *ServerConfig` (`Resources corev1.ResourceRequirements` only — no `Image` or `LogLevel`).
     *   `SkillCatalogStatus`: `ObservedGeneration int64`, `Endpoint string`, `ReadyReplicas int32`, `BoundSkillCount int32`, `BoundSkills []BoundSkillStatus` (`+listType=map`, `+listMapKey=name`), `Conditions []metav1.Condition` (`+listType=map`, `+listMapKey=type`). `BoundSkillStatus` has `Name`, `Version`, `SourceBinding`, `ImageReference`, `MountPath`.
-    *   `+kubebuilder:printcolumn`: `ENDPOINT` (`.status.endpoint`), `BOUND` (`.status.boundSkillCount`), `READY` (`.status.conditions[?(@.type=="Ready")].status`), `AGE` (`.metadata.creationTimestamp`).
+    *   `+kubebuilder:printcolumn`: `ENDPOINT` (`.status.endpoint`), `BOUND` (`.status.boundSkillCount`), `READY` (`.status.conditions[?(@.type=="Ready")].status`), `PROGRESSING` (`.status.conditions[?(@.type=="Progressing")].reason`), `HEALTH` (`.status.conditions[?(@.type=="Degraded")].reason`), `AGE` (`.metadata.creationTimestamp`).
 
 #### 18. `api/v1alpha1/skillbinding_types.go` (`Create`)
 
@@ -695,7 +699,7 @@ Implementation is partitioned into four incremental phases inside a single Go mo
         *   Ports & probes: `8080` (`mcp`), `9090` (`admin`); `livenessProbe` (`/healthz` `:9090`, delay 5s, period 10s, timeout 2s, failure 3); `readinessProbe` (`/readyz` `:9090`, delay 2s, period 5s, timeout 2s, failure 3); **no `startupProbe`**.
         *   Volumes: sorted read-only `corev1.ImageVolumeSource{Reference: s.ImageReference, PullPolicy: corev1.PullIfNotPresent}` mounted at `/skills/<skill-name>`.
     *   **Service Reconciliation**: `ClusterIP` `Service` named `<catalog.Name>` with metadata label `app.kubernetes.io/managed-by: carton-operator`, targeting selector labels on port `8080` (`mcp`) only.
-    *   **Status & Events**: Clone `newStatus := catalog.Status.DeepCopy()` and mutate `Conditions` via `apimeta.SetStatusCondition` (preserving `LastTransitionTime`). Compute `observedGeneration`, `endpoint` (`http://<name>.<namespace>.svc.cluster.local:8080/mcp`), `readyReplicas`, `boundSkillCount`, `boundSkills` (with `sourceBinding`), `Ready` (`True/Available` when `desired > 0 && deploy.Status.ObservedGeneration == deploy.Generation && deploy.Status.UpdatedReplicas == desired && deploy.Status.ReadyReplicas >= desired`, `True/ScaledToZero` when `desired == 0 && deploy.Status.ReadyReplicas == 0`, else `False/Progressing`), and `Degraded` (`True` precedence: `RolloutStalled` when Deployment `Progressing=False/ProgressDeadlineExceeded` > `VersionConflict` > `MaxSkillsExceeded` > `UnresolvedBindings` when `len(res.MissingSkills) > 0 || len(res.MissingVersions) > 0`, with aggregated message; else `False/Nominal`). Call `r.Status().Update` only when `!apiequality.Semantic.DeepEqual(oldStatus, newStatus)`. Emit `events.k8s.io/v1` `Eventf(catalog, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", msg)` only when `Degraded` transitions to `True` or its `Reason`/`Message` changes.
+    *   **Status & Events**: Clone `newStatus := catalog.Status.DeepCopy()` and mutate `Conditions` via `apimeta.SetStatusCondition` (preserving `LastTransitionTime`). Compute `observedGeneration`, `endpoint` (`http://<name>.<namespace>.svc.cluster.local:8080/mcp`), `readyReplicas`, `boundSkillCount`, `boundSkills` (with `sourceBinding`), `Ready` (`True/Available` when `desired > 0 && deploy.Status.ObservedGeneration == deploy.Generation && deploy.Status.UpdatedReplicas == desired && deploy.Status.ReadyReplicas >= desired`, `True/ScaledToZero` when `desired == 0 && deploy.Status.ReadyReplicas == 0`, else `False/Progressing`), `Progressing` (`False/RolloutStalled` on Deployment `ProgressDeadlineExceeded`, `True/RolloutInProgress` when `deploy.Status.ObservedGeneration < deploy.Generation` or `!(UpdatedReplicas == desired && Replicas == desired && AvailableReplicas >= desired)`, else `False/Complete`), and `Degraded` (`True` precedence: `RolloutStalled` when Deployment `Progressing=False/ProgressDeadlineExceeded` > `VersionConflict` > `MaxSkillsExceeded` > `UnresolvedBindings` when `len(res.MissingSkills) > 0 || len(res.MissingVersions) > 0`, with aggregated message; else `False/Nominal`). Call `r.Status().Update` only when `!apiequality.Semantic.DeepEqual(oldStatus, newStatus)`. Emit `events.k8s.io/v1` `Eventf(catalog, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", msg)` only when `Degraded` transitions to `True` or its `Reason`/`Message` changes.
 
 #### 23. `internal/controller/skillbinding_controller.go` (`Create`)
 

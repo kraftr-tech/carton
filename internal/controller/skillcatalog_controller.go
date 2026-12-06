@@ -67,12 +67,17 @@ const (
 	ConditionReady = "Ready"
 	// ConditionDegraded indicates a SkillCatalog has rollout or binding issues.
 	ConditionDegraded = "Degraded"
+	// ConditionProgressing indicates whether the catalog Deployment rollout is
+	// still in flight, complete, or stalled.
+	ConditionProgressing = "Progressing"
 
 	reasonAvailable          = "Available"
 	reasonScaledToZero       = "ScaledToZero"
 	reasonProgressing        = "Progressing"
 	reasonNominal            = "Nominal"
 	reasonRolloutStalled     = "RolloutStalled"
+	reasonRolloutInProgress  = "RolloutInProgress"
+	reasonRolloutComplete    = "Complete"
 	reasonVersionConflict    = "VersionConflict"
 	reasonMaxSkillsExceeded  = "MaxSkillsExceeded"
 	reasonUnresolvedBindings = "UnresolvedBindings"
@@ -400,6 +405,7 @@ func (r *SkillCatalogReconciler) reconcileStatus(
 		readyCond.Message = fmt.Sprintf("Deployment %s is progressing (%d/%d ready replicas)", deploy.Name, deploy.Status.ReadyReplicas, desired)
 	}
 	apimeta.SetStatusCondition(&newStatus.Conditions, readyCond)
+	apimeta.SetStatusCondition(&newStatus.Conditions, buildProgressingCondition(catalog.Generation, deploy, desired))
 
 	maxSkills := int32(DefaultMaxSkills)
 	if catalog.Spec.MaxSkills != nil {
@@ -500,6 +506,38 @@ func buildDegradedCondition(
 		Reason:             reasons[0],
 		Message:            strings.Join(parts, "; "),
 	}
+}
+
+// buildProgressingCondition mirrors the Deployment rollout state so a catalog
+// whose new pods are not yet ready is distinguishable from a settled one during
+// the progressDeadlineSeconds window, before RolloutStalled is reported.
+func buildProgressingCondition(generation int64, deploy *appsv1.Deployment, desired int32) metav1.Condition {
+	cond := metav1.Condition{
+		Type:               ConditionProgressing,
+		ObservedGeneration: generation,
+	}
+	st := deploy.Status
+	switch {
+	case isRolloutStalled(deploy):
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = reasonRolloutStalled
+		cond.Message = fmt.Sprintf("Deployment %s rollout stalled (ProgressDeadlineExceeded): %d/%d updated, %d old replicas still serving",
+			deploy.Name, st.UpdatedReplicas, desired, max(st.Replicas-st.UpdatedReplicas, 0))
+	case st.ObservedGeneration < deploy.Generation:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = reasonRolloutInProgress
+		cond.Message = fmt.Sprintf("Deployment %s spec change not yet observed", deploy.Name)
+	case st.UpdatedReplicas == desired && st.Replicas == desired && st.AvailableReplicas >= desired:
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = reasonRolloutComplete
+		cond.Message = fmt.Sprintf("Deployment %s rollout complete (%d/%d updated replicas available)", deploy.Name, desired, desired)
+	default:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = reasonRolloutInProgress
+		cond.Message = fmt.Sprintf("Deployment %s rollout in progress (%d/%d updated, %d old replicas still serving)",
+			deploy.Name, st.UpdatedReplicas, desired, max(st.Replicas-st.UpdatedReplicas, 0))
+	}
+	return cond
 }
 
 func isRolloutStalled(deploy *appsv1.Deployment) bool {

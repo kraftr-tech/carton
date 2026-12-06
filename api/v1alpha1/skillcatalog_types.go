@@ -111,6 +111,8 @@ type SkillCatalogStatus struct {
 // +kubebuilder:printcolumn:name="ENDPOINT",type="string",JSONPath=".status.endpoint"
 // +kubebuilder:printcolumn:name="BOUND",type="integer",JSONPath=".status.boundSkillCount"
 // +kubebuilder:printcolumn:name="READY",type="string",JSONPath=".status.conditions[?(@.type==\"Ready\")].status"
+// +kubebuilder:printcolumn:name="PROGRESSING",type="string",JSONPath=".status.conditions[?(@.type==\"Progressing\")].reason"
+// +kubebuilder:printcolumn:name="HEALTH",type="string",JSONPath=".status.conditions[?(@.type==\"Degraded\")].reason"
 // +kubebuilder:printcolumn:name="AGE",type="date",JSONPath=".metadata.creationTimestamp"
 
 // SkillCatalog is the Schema for the skillcatalogs API. Each SkillCatalog reconciles
