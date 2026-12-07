@@ -238,3 +238,20 @@ func TestResolvedSkillAnnotationRoundTrip(t *testing.T) {
 		t.Fatalf("round trip = %+v (raw %s)", out, raw)
 	}
 }
+
+func TestIdentityChanges(t *testing.T) {
+	old := []ResolvedSkill{served("first", "1.0.0", "a", testDigestA), served("keep", "1.0.0", "k", testDigestA)}
+	old[0].FrontmatterName = "shared"
+
+	takeover := served("second", "1.0.0", "b", testDigestB)
+	takeover.FrontmatterName = "shared"
+	upgrade := served("keep", "2.0.0", "k", testDigestB)
+
+	got := identityChanges(old, []ResolvedSkill{takeover, upgrade})
+	if len(got) != 1 || got[0].name != "shared" || got[0].from.SkillName != "first" || got[0].to.SkillName != "second" {
+		t.Fatalf("changes = %+v", got)
+	}
+	if got := identityChanges(nil, []ResolvedSkill{takeover}); len(got) != 0 {
+		t.Fatalf("first projection reported changes: %+v", got)
+	}
+}

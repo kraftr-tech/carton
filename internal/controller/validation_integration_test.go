@@ -28,6 +28,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -419,5 +420,77 @@ func TestUpgradeKeepsServingWhileValidating(t *testing.T) {
 			return fmt.Errorf("target = %+v", cs)
 		}
 		return nil
+	})
+}
+
+// TestNameTakeoverEmitsIdentityEvent covers B7/P5: when the Skill serving a
+// skill:// name is unbound, the binding waiting on a NameCollision takes the
+// name and the catalog emits a Warning Event naming both Skills.
+func TestNameTakeoverEmitsIdentityEvent(t *testing.T) {
+	ctx := context.Background()
+	ns := newTestNamespace(t)
+
+	imgFirst := "ghcr.io/acme/skills/first@sha256:9999999999999999999999999999999999999999999999999999999999999991"
+	imgSecond := "ghcr.io/acme/skills/second@sha256:9999999999999999999999999999999999999999999999999999999999999992"
+	for _, img := range []string{imgFirst, imgSecond} {
+		fakeReports.Store(img, validation.Report{Skills: []validation.Loaded{{MountName: "x", Name: "shared"}}})
+	}
+	for name, img := range map[string]string{"first": imgFirst, "second": imgSecond} {
+		mustCreate(t, &v1alpha1.Skill{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       v1alpha1.SkillSpec{Versions: []v1alpha1.SkillVersion{{Version: "1.0.0", Image: img}}},
+		})
+	}
+	mustCreate(t, &v1alpha1.SkillCatalog{ObjectMeta: metav1.ObjectMeta{Name: "ncat", Namespace: ns}})
+	bind := func(name string) {
+		t.Helper()
+		mustCreate(t, &v1alpha1.SkillBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: v1alpha1.SkillBindingSpec{
+				SkillRef:    v1alpha1.SkillReference{Name: name, Version: "1.0.0"},
+				CatalogRefs: []v1alpha1.CatalogReference{{Name: "ncat"}},
+			},
+		})
+	}
+	bind("first")
+	eventually(t, "first Bound", func() error {
+		cs, err := getBindingTarget(ctx, ns, "first")
+		if err != nil {
+			return err
+		}
+		if cs.State != StateBound {
+			return fmt.Errorf("target = %+v", cs)
+		}
+		return nil
+	})
+	bind("second")
+	eventually(t, "second NameCollision", func() error {
+		cs, err := getBindingTarget(ctx, ns, "second")
+		if err != nil {
+			return err
+		}
+		if cs.State != StateNameCollision {
+			return fmt.Errorf("target = %+v", cs)
+		}
+		return nil
+	})
+
+	if err := k8sClient.Delete(ctx, &v1alpha1.SkillBinding{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "SkillIdentityChanged event", func() error {
+		var evList eventsv1.EventList
+		if err := k8sClient.List(ctx, &evList, client.InNamespace(ns)); err != nil {
+			return err
+		}
+		for _, ev := range evList.Items {
+			if ev.Regarding.Kind == "SkillCatalog" && ev.Regarding.Name == "ncat" &&
+				ev.Type == corev1.EventTypeWarning && ev.Reason == reasonSkillIdentityChanged &&
+				strings.Contains(ev.Note, "skill://shared now served by Skill second@1.0.0") &&
+				strings.Contains(ev.Note, "previously by Skill first@1.0.0") {
+				return nil
+			}
+		}
+		return fmt.Errorf("no SkillIdentityChanged event among %d events", len(evList.Items))
 	})
 }

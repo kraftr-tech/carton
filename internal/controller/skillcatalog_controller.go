@@ -17,9 +17,11 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -87,15 +89,18 @@ const (
 	// projected onto its pod template (JSON list of ResolvedSkill). It is the
 	// source of truth for what the catalog serves, used to retain a served
 	// version when its binding's requested version cannot be mounted.
-	servedSkillsAnnotation   = "mcp.kraftr.tech/served-skills"
-	reasonRetainedSkills     = "RetainedSkills"
-	reasonRolloutStalled     = "RolloutStalled"
-	reasonRolloutInProgress  = "RolloutInProgress"
-	reasonRolloutComplete    = "Complete"
-	reasonVersionConflict    = "VersionConflict"
-	reasonMaxSkillsExceeded  = "MaxSkillsExceeded"
-	reasonUnresolvedBindings = "UnresolvedBindings"
-	reasonMissingPullCreds   = "MissingPullCredentials"
+	servedSkillsAnnotation = "mcp.kraftr.tech/served-skills"
+	reasonRetainedSkills   = "RetainedSkills"
+	// reasonSkillIdentityChanged is the Warning Event emitted when a
+	// skill:// name switches to another Skill.
+	reasonSkillIdentityChanged = "SkillIdentityChanged"
+	reasonRolloutStalled       = "RolloutStalled"
+	reasonRolloutInProgress    = "RolloutInProgress"
+	reasonRolloutComplete      = "Complete"
+	reasonVersionConflict      = "VersionConflict"
+	reasonMaxSkillsExceeded    = "MaxSkillsExceeded"
+	reasonUnresolvedBindings   = "UnresolvedBindings"
+	reasonMissingPullCreds     = "MissingPullCredentials"
 )
 
 // SkillCatalogReconciler reconciles a SkillCatalog object into a dedicated
@@ -158,6 +163,14 @@ func (r *SkillCatalogReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if r.Recorder != nil {
+		for _, c := range identityChanges(served, res.Accepted) {
+			r.Recorder.Eventf(&catalog, nil, corev1.EventTypeWarning, reasonSkillIdentityChanged, "Reconcile",
+				"skill://%s now served by Skill %s@%s (%s) via SkillBinding %s, previously by Skill %s@%s (%s)",
+				c.name, c.to.SkillName, c.to.Version, c.to.ImageReference, c.to.SourceBinding,
+				c.from.SkillName, c.from.Version, c.from.ImageReference)
+		}
+	}
 
 	if err := r.reconcileService(ctx, &catalog); err != nil {
 		return ctrl.Result{}, err
@@ -194,6 +207,31 @@ func (r *SkillCatalogReconciler) servedSkills(ctx context.Context, catalog *v1al
 		return nil, nil
 	}
 	return served, nil
+}
+
+type identityChange struct {
+	name     string
+	from, to ResolvedSkill
+}
+
+// identityChanges lists the frontmatter.names whose serving Skill differs
+// between the previously served set and the new one, sorted by name. A
+// version change of the same Skill is an upgrade, not an identity change.
+func identityChanges(served, accepted []ResolvedSkill) []identityChange {
+	before := make(map[string]ResolvedSkill, len(served))
+	for _, s := range served {
+		if s.FrontmatterName != "" {
+			before[s.FrontmatterName] = s
+		}
+	}
+	var out []identityChange
+	for _, s := range accepted {
+		if prev, ok := before[s.FrontmatterName]; ok && prev.SkillName != s.SkillName {
+			out = append(out, identityChange{name: s.FrontmatterName, from: prev, to: s})
+		}
+	}
+	slices.SortFunc(out, func(a, b identityChange) int { return cmp.Compare(a.name, b.name) })
+	return out
 }
 
 func (r *SkillCatalogReconciler) reconcileDeployment(
