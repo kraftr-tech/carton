@@ -36,6 +36,7 @@ func TestBuildProgressingCondition(t *testing.T) {
 		generation int64
 		status     appsv1.DeploymentStatus
 		desired    int32
+		awaiting   []ValidationDetail
 		wantStatus metav1.ConditionStatus
 		wantReason string
 	}{
@@ -73,6 +74,15 @@ func TestBuildProgressingCondition(t *testing.T) {
 			wantReason: reasonRolloutComplete,
 		},
 		{
+			name:       "rollout complete, validation pending",
+			generation: 3,
+			status:     appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			desired:    1,
+			awaiting:   []ValidationDetail{{BindingName: "b", SkillName: "s", Version: "1.0.0"}},
+			wantStatus: metav1.ConditionTrue,
+			wantReason: reasonAwaitingValidation,
+		},
+		{
 			name:       "progress deadline exceeded",
 			generation: 3,
 			status:     appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1, Conditions: stalled},
@@ -88,7 +98,7 @@ func TestBuildProgressingCondition(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "cat", Generation: tt.generation},
 				Status:     tt.status,
 			}
-			got := buildProgressingCondition(7, deploy, tt.desired)
+			got := buildProgressingCondition(7, deploy, tt.desired, tt.awaiting)
 			if got.Type != ConditionProgressing || got.Status != tt.wantStatus || got.Reason != tt.wantReason {
 				t.Fatalf("got %s=%s (%s), want %s (%s): %s", got.Type, got.Status, got.Reason, tt.wantStatus, tt.wantReason, got.Message)
 			}

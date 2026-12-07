@@ -11,6 +11,7 @@ COPY cmd/server/ cmd/server/
 COPY internal/skills/ internal/skills/
 COPY internal/mcpserver/ internal/mcpserver/
 COPY internal/httpserver/ internal/httpserver/
+COPY internal/validation/ internal/validation/
 
 ARG TARGETOS=linux
 ARG TARGETARCH

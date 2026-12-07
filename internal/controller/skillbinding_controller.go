@@ -60,6 +60,14 @@ const (
 	StateMaxSkillsExceeded = "MaxSkillsExceeded"
 	// StateMissingPullCredentials indicates the Skill's imagePullSecrets do not cover its registry.
 	StateMissingPullCredentials = "MissingPullCredentials"
+	// StateAwaitingValidation indicates the requested version's validation Job
+	// has not reported yet.
+	StateAwaitingValidation = "AwaitingValidation"
+	// StateInvalidSkill indicates the requested version failed validation.
+	StateInvalidSkill = "InvalidSkill"
+	// StateNameCollision indicates another Skill bound to the catalog already
+	// serves the same SKILL.md frontmatter.name.
+	StateNameCollision = "NameCollision"
 )
 
 const (
@@ -73,6 +81,8 @@ const (
 	reasonConflictingVersionBound  = "ConflictingVersionBound"
 	reasonCatalogCapacityReached   = "CatalogCapacityReached"
 	reasonPullSecretMismatch       = "PullSecretMismatch"
+	reasonValidationPending        = "ValidationPending"
+	reasonFrontmatterNameTaken     = "FrontmatterNameTaken"
 
 	// Aggregate SkillBinding Ready condition reasons.
 	reasonAllBound       = "AllBound"
@@ -132,6 +142,11 @@ func (r *SkillBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		credErr = CheckSkillPullCredentials(&skill, imageRef, secretsByName)
 	}
 
+	var validation *v1alpha1.SkillVersionStatus
+	if versionFound {
+		validation = ValidationFor(&skill, version, imageRef)
+	}
+
 	sortedRefs := make([]v1alpha1.CatalogReference, len(binding.Spec.CatalogRefs))
 	copy(sortedRefs, binding.Spec.CatalogRefs)
 	slices.SortFunc(sortedRefs, func(a, b v1alpha1.CatalogReference) int {
@@ -143,7 +158,7 @@ func (r *SkillBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	pendingCount := 0
 
 	for _, ref := range sortedRefs {
-		cs, err := r.evaluateTarget(ctx, &binding, ref.Name, skillFound, versionFound, credErr)
+		cs, err := r.evaluateTarget(ctx, &binding, ref.Name, skillFound, versionFound, credErr, validation)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -210,6 +225,7 @@ func (r *SkillBindingReconciler) evaluateTarget(
 	skillFound bool,
 	versionFound bool,
 	credErr error,
+	validation *v1alpha1.SkillVersionStatus,
 ) (v1alpha1.CatalogBindingStatus, error) {
 	skillName := binding.Spec.SkillRef.Name
 	version := binding.Spec.SkillRef.Version
@@ -241,6 +257,27 @@ func (r *SkillBindingReconciler) evaluateTarget(
 		}, nil
 	}
 
+	switch {
+	case validation == nil || validation.State == SkillVersionPending:
+		msg := fmt.Sprintf("Waiting for validation of %s@%s", skillName, version)
+		if validation != nil && validation.Message != "" {
+			msg += ": " + validation.Message
+		}
+		return v1alpha1.CatalogBindingStatus{
+			Name:    catalogName,
+			State:   StateAwaitingValidation,
+			Reason:  reasonValidationPending,
+			Message: msg,
+		}, nil
+	case validation.State == SkillVersionInvalid:
+		return v1alpha1.CatalogBindingStatus{
+			Name:    catalogName,
+			State:   StateInvalidSkill,
+			Reason:  validation.Reason,
+			Message: fmt.Sprintf("%s@%s failed validation: %s", skillName, version, validation.Message),
+		}, nil
+	}
+
 	var catalog v1alpha1.SkillCatalog
 	if err := r.Get(ctx, types.NamespacedName{Namespace: binding.Namespace, Name: catalogName}, &catalog); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -252,6 +289,16 @@ func (r *SkillBindingReconciler) evaluateTarget(
 			}, nil
 		}
 		return v1alpha1.CatalogBindingStatus{}, err
+	}
+
+	if winner := frontmatterOwner(catalog.Status.BoundSkills, skillName, validation.SkillName); winner != nil {
+		return v1alpha1.CatalogBindingStatus{
+			Name:   catalogName,
+			State:  StateNameCollision,
+			Reason: reasonFrontmatterNameTaken,
+			Message: fmt.Sprintf("%s@%s declares frontmatter.name %q, already served in catalog %s by Skill %s via SkillBinding %s",
+				skillName, version, validation.SkillName, catalogName, winner.Name, winner.SourceBinding),
+		}, nil
 	}
 
 	for _, entry := range catalog.Status.BoundSkills {
@@ -305,6 +352,17 @@ func (r *SkillBindingReconciler) evaluateTarget(
 	}, nil
 }
 
+// frontmatterOwner returns the bound entry of another Skill serving
+// frontmatterName, or nil.
+func frontmatterOwner(bound []v1alpha1.BoundSkillStatus, skillName, frontmatterName string) *v1alpha1.BoundSkillStatus {
+	for i := range bound {
+		if bound[i].Name != skillName && bound[i].SkillName != "" && bound[i].SkillName == frontmatterName {
+			return &bound[i]
+		}
+	}
+	return nil
+}
+
 func (r *SkillBindingReconciler) emitTargetEvents(
 	binding *v1alpha1.SkillBinding,
 	oldStatuses []v1alpha1.CatalogBindingStatus,
@@ -340,7 +398,7 @@ func (r *SkillBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&v1alpha1.Skill{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForSkill),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(skillSpecOrValidationChanged()),
 		).
 		Watches(
 			&v1alpha1.SkillCatalog{},

@@ -1,5 +1,5 @@
 ---
-name: hello-carton2
+name: hello-carton
 description: Greets the user and explains how Carton serves SEP-2640 skills over MCP. Use when the user asks to test the Carton skills server or says "hello carton".
 license: Apache-2.0
 metadata:

@@ -189,6 +189,11 @@ spec:
                     name:
                       description: name is the metadata.name of the bound Skill CR.
                       type: string
+                    skillName:
+                      description: |-
+                        skillName is the SKILL.md frontmatter.name of the bound version, unique
+                        within the catalog.
+                      type: string
                     sourceBinding:
                       description: sourceBinding is the earliest-ordered SkillBinding
                         that selected this (name, version).

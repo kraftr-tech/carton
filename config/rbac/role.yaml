@@ -7,6 +7,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - pods
   - secrets
   verbs:
   - get
@@ -37,6 +38,16 @@ rules:
   - update
   - watch
 - apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
   - events.k8s.io
   resources:
   - events
@@ -58,6 +69,7 @@ rules:
   resources:
   - skillbindings/status
   - skillcatalogs/status
+  - skills/status
   verbs:
   - get
   - patch

@@ -28,6 +28,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kraftr-tech/carton/internal/validation"
 )
 
 type syncBuffer struct {
@@ -177,6 +179,87 @@ func TestRunQuarantineWithholdsReadiness(t *testing.T) {
 	}
 	if !strings.Contains(s.logs.String(), `"reason":"name_collision"`) {
 		t.Fatalf("quarantine not logged:\n%s", s.logs.String())
+	}
+}
+
+func readReport(t *testing.T, path string) validation.Report {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := validation.Decode(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestValidateReportsQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "a", "dup")
+	writeSkill(t, dir, "b", "dup")
+	writeSkill(t, dir, "ok", "ok")
+	report := filepath.Join(t.TempDir(), "report")
+	var logs syncBuffer
+	code := run(context.Background(), []string{"validate", "--skills-dir=" + dir, "--report-file=" + report}, &logs, io.Discard)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d (quarantine is a successful validation)", code, exitOK)
+	}
+	r := readReport(t, report)
+	if r.Loaded != 1 || r.QuarantinedCount != 2 || len(r.Quarantined) != 2 {
+		t.Fatalf("report = %+v", r)
+	}
+	if len(r.Skills) != 1 || r.Skills[0].MountName != "ok" || r.Skills[0].Name != "ok" {
+		t.Fatalf("loaded skills = %+v", r.Skills)
+	}
+	for i, mount := range []string{"a", "b"} {
+		q := r.Quarantined[i]
+		if q.MountName != mount || q.Reason != "name_collision" || !strings.Contains(q.Detail, `"dup"`) {
+			t.Fatalf("entry %d = %+v", i, q)
+		}
+	}
+	if !strings.Contains(logs.String(), `"msg":"skill quarantined"`) {
+		t.Fatalf("quarantine not logged:\n%s", logs.String())
+	}
+}
+
+func TestValidateHealthyAndEmpty(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "hello", "hello")
+	for name, skillsDir := range map[string]string{"healthy": dir, "missing dir": filepath.Join(dir, "missing")} {
+		t.Run(name, func(t *testing.T) {
+			report := filepath.Join(t.TempDir(), "report")
+			if code := run(context.Background(), []string{"validate", "--skills-dir=" + skillsDir, "--report-file=" + report}, io.Discard, io.Discard); code != exitOK {
+				t.Fatalf("exit = %d", code)
+			}
+			if r := readReport(t, report); r.QuarantinedCount != 0 || r.Error != "" {
+				t.Fatalf("report = %+v", r)
+			}
+		})
+	}
+}
+
+func TestValidateFailures(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(t.TempDir(), "report")
+	if code := run(context.Background(), []string{"validate", "--skills-dir=" + file, "--report-file=" + report}, io.Discard, io.Discard); code != exitError {
+		t.Fatalf("unindexable dir: exit = %d, want %d", code, exitError)
+	}
+	if r := readReport(t, report); r.Error == "" {
+		t.Fatalf("report = %+v, want error", r)
+	}
+	unwritable := filepath.Join(t.TempDir(), "missing", "report")
+	if code := run(context.Background(), []string{"validate", "--skills-dir=" + t.TempDir(), "--report-file=" + unwritable}, io.Discard, io.Discard); code != exitError {
+		t.Fatalf("unwritable report: exit = %d, want %d", code, exitError)
+	}
+	for _, args := range [][]string{{"validate", "--bogus"}, {"validate", "extra"}} {
+		if code := run(context.Background(), args, io.Discard, io.Discard); code != exitUsage {
+			t.Fatalf("%v: exit = %d, want %d", args, code, exitUsage)
+		}
 	}
 }
 

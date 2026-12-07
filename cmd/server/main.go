@@ -36,6 +36,7 @@ import (
 	"github.com/kraftr-tech/carton/internal/httpserver"
 	"github.com/kraftr-tech/carton/internal/mcpserver"
 	"github.com/kraftr-tech/carton/internal/skills"
+	"github.com/kraftr-tech/carton/internal/validation"
 )
 
 // version is injected at build time with -ldflags "-X main.version=...".
@@ -108,7 +109,11 @@ func main() {
 }
 
 // run starts carton-server and blocks until ctx is cancelled or a listener fails.
+// With "validate" as first argument it instead runs the one-shot validator.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "validate" {
+		return runValidate(args[1:], stdout, stderr)
+	}
 	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
@@ -150,23 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			logger.Error("closing catalog", slog.Any("error", err))
 		}
 	}()
-	quarantined := catalog.Quarantined()
-	counts := map[skills.QuarantineReason]int{}
-	for _, q := range quarantined {
-		counts[q.Reason]++
-		logger.Error("skill quarantined",
-			slog.String("mount_name", q.MountName),
-			slog.String("reason", string(q.Reason)),
-			slog.String("sub_reason", q.SubReason),
-			slog.String("detail", q.Detail))
-	}
-	loaded := catalog.List()
-	for _, s := range loaded {
-		logger.Info("skill loaded",
-			slog.String("mount_name", s.MountName),
-			slog.String("skill_name", s.Name),
-			slog.Int("resources", len(s.Resources)))
-	}
+	quarantined, loaded, counts := logCatalog(logger, catalog)
 	metrics.SetSkillsCounts(len(loaded), counts)
 
 	mcpSrv, err := mcpserver.New(catalog, mcpserver.Options{
@@ -220,6 +209,96 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	shutdownAdmin()
 	logger.Info("stopped")
+	return code
+}
+
+// logCatalog logs every loaded and quarantined skill and returns them with
+// per-reason quarantine counts.
+func logCatalog(logger *slog.Logger, catalog *skills.Catalog) (
+	[]skills.QuarantinedSkill, []skills.SkillEntry, map[skills.QuarantineReason]int,
+) {
+	quarantined := catalog.Quarantined()
+	counts := map[skills.QuarantineReason]int{}
+	for _, q := range quarantined {
+		counts[q.Reason]++
+		logger.Error("skill quarantined",
+			slog.String("mount_name", q.MountName),
+			slog.String("reason", string(q.Reason)),
+			slog.String("sub_reason", q.SubReason),
+			slog.String("detail", q.Detail))
+	}
+	loaded := catalog.List()
+	for _, s := range loaded {
+		logger.Info("skill loaded",
+			slog.String("mount_name", s.MountName),
+			slog.String("skill_name", s.Name),
+			slog.Int("resources", len(s.Resources)))
+	}
+	return quarantined, loaded, counts
+}
+
+// runValidate indexes --skills-dir once and writes a compact
+// validation.Report to --report-file (the container termination message by
+// default). carton-operator runs it in a validation Job per (Skill, version)
+// and reads the report from the Pod status, without contacting the pod.
+// Quarantined skills are a successful validation outcome (exit 0). It exits 1
+// only if the directory cannot be indexed or the report cannot be written.
+func runValidate(args []string, stdout, stderr io.Writer) int {
+	var skillsDir, reportFile string
+	fs := flag.NewFlagSet("carton-server validate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&skillsDir, "skills-dir", "/skills", "directory containing one subdirectory per skill")
+	fs.StringVar(&reportFile, "report-file", "/dev/termination-log", "file receiving the JSON validation report")
+	if err := fs.Parse(args); err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			_, _ = fmt.Fprintf(stderr, "carton-server validate: %v\n", err)
+		}
+		return exitUsage
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "carton-server validate: unexpected arguments: %v\n", fs.Args())
+		return exitUsage
+	}
+	logger := slog.New(slog.NewJSONHandler(stdout, nil))
+	logger.Info("validating skills", slog.String("version", version), slog.String("skills_dir", skillsDir))
+
+	var report validation.Report
+	code := exitOK
+	catalog, err := skills.LoadDir(skillsDir)
+	if err != nil {
+		logger.Error("loading skills", slog.Any("error", err))
+		report.Error = err.Error()
+		code = exitError
+	} else {
+		quarantined, loaded, _ := logCatalog(logger, catalog)
+		if err := catalog.Close(); err != nil {
+			logger.Error("closing catalog", slog.Any("error", err))
+		}
+		report.Loaded = len(loaded)
+		for _, l := range loaded {
+			report.Skills = append(report.Skills, validation.Loaded{MountName: l.MountName, Name: l.Name})
+		}
+		report.QuarantinedCount = len(quarantined)
+		for _, q := range quarantined {
+			report.Quarantined = append(report.Quarantined, validation.Quarantined{
+				MountName: q.MountName,
+				Reason:    string(q.Reason),
+				Detail:    q.Detail,
+			})
+		}
+	}
+
+	data, err := validation.Encode(report)
+	if err == nil {
+		err = os.WriteFile(reportFile, data, 0o600)
+	}
+	if err != nil {
+		logger.Error("writing validation report", slog.String("report_file", reportFile), slog.Any("error", err))
+		return exitError
+	}
+	logger.Info("validation complete",
+		slog.Int("skills_loaded", report.Loaded),
+		slog.Int("skills_quarantined", report.QuarantinedCount))
 	return code
 }
 

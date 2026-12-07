@@ -10,6 +10,7 @@ RUN go mod download
 COPY api/ api/
 COPY cmd/operator/ cmd/operator/
 COPY internal/controller/ internal/controller/
+COPY internal/validation/ internal/validation/
 
 ARG TARGETOS=linux
 ARG TARGETARCH

@@ -144,6 +144,9 @@ spec:
                       - VersionConflict
                       - MaxSkillsExceeded
                       - MissingPullCredentials
+                      - AwaitingValidation
+                      - InvalidSkill
+                      - NameCollision
                       type: string
                   required:
                   - name

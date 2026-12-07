@@ -69,6 +69,11 @@ type BoundSkillStatus struct {
 
 	// mountPath is the read-only container mount path (for example, /skills/<name>).
 	MountPath string `json:"mountPath"`
+
+	// skillName is the SKILL.md frontmatter.name of the bound version, unique
+	// within the catalog.
+	// +optional
+	SkillName string `json:"skillName,omitempty"`
 }
 
 // SkillCatalogStatus defines the observed state of SkillCatalog.

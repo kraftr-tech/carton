@@ -29,6 +29,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -115,6 +116,8 @@ func TestMain(m *testing.M) {
 			ByObject: map[client.Object]cache.ByObject{
 				&appsv1.Deployment{}: {Label: managedSelector},
 				&corev1.Service{}:    {Label: managedSelector},
+				&batchv1.Job{}:       {Label: managedSelector},
+				&corev1.Pod{}:        {Label: managedSelector},
 				&corev1.Secret{}:     {Label: pullSecretSelector},
 			},
 		},
@@ -135,6 +138,16 @@ func TestMain(m *testing.M) {
 	}).SetupWithManager(mgr); err != nil {
 		_ = env.Stop()
 		fmt.Fprintf(os.Stderr, "setup SkillCatalogReconciler: %v\n", err)
+		os.Exit(1)
+	}
+	if err := (&SkillReconciler{
+		Client:      mgr.GetClient(),
+		Scheme:      mgr.GetScheme(),
+		Recorder:    recorder,
+		ServerImage: testServerImage,
+	}).SetupWithManager(mgr); err != nil {
+		_ = env.Stop()
+		fmt.Fprintf(os.Stderr, "setup SkillReconciler: %v\n", err)
 		os.Exit(1)
 	}
 	if err := (&SkillBindingReconciler{
@@ -162,6 +175,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "manager cache failed to sync\n")
 		os.Exit(1)
 	}
+
+	// envtest runs neither a Job controller nor a kubelet: simulate the
+	// validation pods of operator-created Jobs.
+	go runFakeValidator(mgrCtx)
 
 	code := m.Run()
 
@@ -275,17 +292,28 @@ func TestCRDValidationAndCEL(t *testing.T) {
 		}
 		mustCreate(t, skill)
 
+		// The SkillReconciler may update status concurrently, so each update
+		// starts from the latest object.
+		update := func(mutate func(*v1alpha1.Skill)) error {
+			return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var cur v1alpha1.Skill
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(skill), &cur); err != nil {
+					return err
+				}
+				mutate(&cur)
+				return k8sClient.Update(ctx, &cur)
+			})
+		}
+
 		// Single-step in-place image mutation must fail.
-		mutated := skill.DeepCopy()
-		mutated.Spec.Versions[0].Image = imgV2
-		if err := k8sClient.Update(ctx, mutated); !apierrors.IsInvalid(err) {
+		if err := update(func(s *v1alpha1.Skill) { s.Spec.Versions[0].Image = imgV2 }); !apierrors.IsInvalid(err) {
 			t.Fatalf("expected Invalid CEL error on in-place image mutation, got %v", err)
 		}
 
 		// Appending a new version must succeed.
-		appended := skill.DeepCopy()
-		appended.Spec.Versions = append(appended.Spec.Versions, v1alpha1.SkillVersion{Version: "1.1.0", Image: imgV2})
-		if err := k8sClient.Update(ctx, appended); err != nil {
+		if err := update(func(s *v1alpha1.Skill) {
+			s.Spec.Versions = append(s.Spec.Versions, v1alpha1.SkillVersion{Version: "1.1.0", Image: imgV2})
+		}); err != nil {
 			t.Fatalf("appending version failed: %v", err)
 		}
 	})
@@ -703,7 +731,8 @@ func TestSkillBindingUpgradeAndCatalogRefRemoval(t *testing.T) {
 	probed := bindingBeforeUpgrade.DeepCopy()
 	probed.Spec.SkillRef.Version = "1.1.0"
 	reconciler := &SkillBindingReconciler{Client: k8sClient, Scheme: testScheme}
-	cs, err := reconciler.evaluateTarget(ctx, probed, "cat-a", true, true, nil)
+	cs, err := reconciler.evaluateTarget(ctx, probed, "cat-a", true, true, nil,
+		&v1alpha1.SkillVersionStatus{Version: "1.1.0", State: SkillVersionValidated, SkillName: "sql-review"})
 	if err != nil {
 		t.Fatalf("evaluateTarget: %v", err)
 	}

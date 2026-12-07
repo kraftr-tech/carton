@@ -75,13 +75,20 @@ const (
 	reasonScaledToZero       = "ScaledToZero"
 	reasonProgressing        = "Progressing"
 	reasonNominal            = "Nominal"
-	reasonRolloutStalled     = "RolloutStalled"
-	reasonRolloutInProgress  = "RolloutInProgress"
-	reasonRolloutComplete    = "Complete"
-	reasonVersionConflict    = "VersionConflict"
-	reasonMaxSkillsExceeded  = "MaxSkillsExceeded"
-	reasonUnresolvedBindings = "UnresolvedBindings"
-	reasonMissingPullCreds   = "MissingPullCredentials"
+	reasonInvalidSkill       = "InvalidSkill"
+	reasonNameCollision      = "NameCollision"
+	reasonAwaitingValidation = "AwaitingValidation"
+
+	// legacySkillsChecksumAnnotation was set on pod templates by the removed
+	// validate-skills init container; it is stripped on reconcile.
+	legacySkillsChecksumAnnotation = "mcp.kraftr.tech/skills-checksum"
+	reasonRolloutStalled           = "RolloutStalled"
+	reasonRolloutInProgress        = "RolloutInProgress"
+	reasonRolloutComplete          = "Complete"
+	reasonVersionConflict          = "VersionConflict"
+	reasonMaxSkillsExceeded        = "MaxSkillsExceeded"
+	reasonUnresolvedBindings       = "UnresolvedBindings"
+	reasonMissingPullCreds         = "MissingPullCredentials"
 )
 
 // SkillCatalogReconciler reconciles a SkillCatalog object into a dedicated
@@ -201,6 +208,9 @@ func (r *SkillCatalogReconciler) reconcileDeployment(
 		deploy.Spec.Template.Labels[appNameLabel] = appNameValue
 		deploy.Spec.Template.Labels[appInstanceLabel] = catalog.Name
 		deploy.Spec.Template.Labels[ManagedByLabel] = ManagedByValue
+		// Drop the skills-checksum annotation and validate-skills init
+		// container written by earlier operator versions.
+		delete(deploy.Spec.Template.Annotations, legacySkillsChecksumAnnotation)
 
 		podSpec := &deploy.Spec.Template.Spec
 		podSpec.AutomountServiceAccountToken = ptr.To(false)
@@ -298,6 +308,8 @@ func (r *SkillCatalogReconciler) reconcileDeployment(
 			FailureThreshold:    3,
 		}
 		c.StartupProbe = nil
+
+		podSpec.InitContainers = nil
 		c.VolumeMounts = mounts
 
 		return controllerutil.SetControllerReference(catalog, deploy, r.Scheme)
@@ -370,6 +382,7 @@ func (r *SkillCatalogReconciler) reconcileStatus(
 				SourceBinding:  s.SourceBinding,
 				ImageReference: s.ImageReference,
 				MountPath:      s.MountPath,
+				SkillName:      s.FrontmatterName,
 			})
 			newStatus.BoundSkillCount++
 		}
@@ -405,7 +418,7 @@ func (r *SkillCatalogReconciler) reconcileStatus(
 		readyCond.Message = fmt.Sprintf("Deployment %s is progressing (%d/%d ready replicas)", deploy.Name, deploy.Status.ReadyReplicas, desired)
 	}
 	apimeta.SetStatusCondition(&newStatus.Conditions, readyCond)
-	apimeta.SetStatusCondition(&newStatus.Conditions, buildProgressingCondition(catalog.Generation, deploy, desired))
+	apimeta.SetStatusCondition(&newStatus.Conditions, buildProgressingCondition(catalog.Generation, deploy, desired, res.AwaitingValidation))
 
 	maxSkills := int32(DefaultMaxSkills)
 	if catalog.Spec.MaxSkills != nil {
@@ -451,6 +464,23 @@ func buildDegradedCondition(
 	if isRolloutStalled(deploy) {
 		reasons = append(reasons, reasonRolloutStalled)
 		parts = append(parts, fmt.Sprintf("Deployment %s rollout stalled (ProgressDeadlineExceeded)", deploy.Name))
+	}
+	if len(res.Invalid) > 0 {
+		reasons = append(reasons, reasonInvalidSkill)
+		invalid := make([]string, 0, len(res.Invalid))
+		for _, v := range res.Invalid {
+			invalid = append(invalid, fmt.Sprintf("%s@%s from %s (%s: %s)", v.SkillName, v.Version, v.BindingName, v.Reason, v.Message))
+		}
+		parts = append(parts, "invalid skills not mounted: "+strings.Join(invalid, ", "))
+	}
+	if len(res.NameCollisions) > 0 {
+		reasons = append(reasons, reasonNameCollision)
+		collisions := make([]string, 0, len(res.NameCollisions))
+		for _, c := range res.NameCollisions {
+			collisions = append(collisions, fmt.Sprintf("%s@%s from %s declares frontmatter.name %q already served by %s from %s",
+				c.SkillName, c.Version, c.BindingName, c.FrontmatterName, c.WinningSkill, c.WinningBinding))
+		}
+		parts = append(parts, "name collision: "+strings.Join(collisions, ", "))
 	}
 	if len(res.Conflicts) > 0 {
 		reasons = append(reasons, reasonVersionConflict)
@@ -511,7 +541,7 @@ func buildDegradedCondition(
 // buildProgressingCondition mirrors the Deployment rollout state so a catalog
 // whose new pods are not yet ready is distinguishable from a settled one during
 // the progressDeadlineSeconds window, before RolloutStalled is reported.
-func buildProgressingCondition(generation int64, deploy *appsv1.Deployment, desired int32) metav1.Condition {
+func buildProgressingCondition(generation int64, deploy *appsv1.Deployment, desired int32, awaiting []ValidationDetail) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               ConditionProgressing,
 		ObservedGeneration: generation,
@@ -527,6 +557,14 @@ func buildProgressingCondition(generation int64, deploy *appsv1.Deployment, desi
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = reasonRolloutInProgress
 		cond.Message = fmt.Sprintf("Deployment %s spec change not yet observed", deploy.Name)
+	case st.UpdatedReplicas == desired && st.Replicas == desired && st.AvailableReplicas >= desired && len(awaiting) > 0:
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = reasonAwaitingValidation
+		pending := make([]string, 0, len(awaiting))
+		for _, a := range awaiting {
+			pending = append(pending, fmt.Sprintf("%s@%s from %s", a.SkillName, a.Version, a.BindingName))
+		}
+		cond.Message = "Waiting for validation of " + strings.Join(pending, ", ")
 	case st.UpdatedReplicas == desired && st.Replicas == desired && st.AvailableReplicas >= desired:
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = reasonRolloutComplete
@@ -588,7 +626,7 @@ func (r *SkillCatalogReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&v1alpha1.Skill{},
 			handler.EnqueueRequestsFromMapFunc(r.requestsForSkill),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+			builder.WithPredicates(skillSpecOrValidationChanged()),
 		).
 		Watches(
 			&corev1.Secret{},

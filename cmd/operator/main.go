@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -136,7 +137,10 @@ func newManager(restCfg *rest.Config, cfg config, scheme *runtime.Scheme) (ctrl.
 			ByObject: map[client.Object]cache.ByObject{
 				&appsv1.Deployment{}: {Label: managedSelector},
 				&corev1.Service{}:    {Label: managedSelector},
-				&corev1.Secret{}:     {Label: pullSecretSelector},
+				// Skill validation Jobs and their pods, read for validation reports.
+				&batchv1.Job{}:   {Label: managedSelector},
+				&corev1.Pod{}:    {Label: managedSelector},
+				&corev1.Secret{}: {Label: pullSecretSelector},
 			},
 		},
 	})
@@ -154,6 +158,15 @@ func newManager(restCfg *rest.Config, cfg config, scheme *runtime.Scheme) (ctrl.
 		ServerLogLevel: cfg.serverLogLevel,
 	}).SetupWithManager(mgr); err != nil {
 		return nil, fmt.Errorf("setting up SkillCatalog controller: %w", err)
+	}
+
+	if err := (&controller.SkillReconciler{
+		Client:      mgr.GetClient(),
+		Scheme:      mgr.GetScheme(),
+		Recorder:    recorder,
+		ServerImage: cfg.serverImage,
+	}).SetupWithManager(mgr); err != nil {
+		return nil, fmt.Errorf("setting up Skill controller: %w", err)
 	}
 
 	if err := (&controller.SkillBindingReconciler{

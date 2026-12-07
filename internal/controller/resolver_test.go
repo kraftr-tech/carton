@@ -34,7 +34,19 @@ const (
 	testDigestB = "ghcr.io/acme/skills/sample@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
+// makeSkill returns a Skill whose versions are all Validated with
+// frontmatter.name equal to the Skill name.
 func makeSkill(name string, versions ...v1alpha1.SkillVersion) *v1alpha1.Skill {
+	s := makeUnvalidatedSkill(name, versions...)
+	for _, v := range versions {
+		s.Status.Versions = append(s.Status.Versions, v1alpha1.SkillVersionStatus{
+			Version: v.Version, Image: v.Image, State: SkillVersionValidated, SkillName: name,
+		})
+	}
+	return s
+}
+
+func makeUnvalidatedSkill(name string, versions ...v1alpha1.SkillVersion) *v1alpha1.Skill {
 	return &v1alpha1.Skill{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "platform-skills"},
 		Spec:       v1alpha1.SkillSpec{Versions: versions},

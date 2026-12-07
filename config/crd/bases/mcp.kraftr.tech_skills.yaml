@@ -15,6 +15,9 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .status.validated
+      name: VALIDATED
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: AGE
       type: date
@@ -23,7 +26,8 @@ spec:
       openAPIV3Schema:
         description: |-
           Skill is the Schema for the skills API. It declares a logical SEP-2640 skill
-          and its digest-pinned OCI image versions, with no status subresource in MVP v1.
+          and its digest-pinned OCI image versions. Its status records pre-mount
+          validation results of referenced versions.
         properties:
           apiVersion:
             description: |-
@@ -107,9 +111,81 @@ spec:
             required:
             - versions
             type: object
+          status:
+            description: status reports pre-mount validation results.
+            properties:
+              observedGeneration:
+                description: observedGeneration is the most recent metadata.generation
+                  observed by the controller.
+                format: int64
+                type: integer
+              validated:
+                description: validated summarizes validation as "<Validated versions>/<spec
+                  versions>".
+                type: string
+              versions:
+                description: |-
+                  versions lists the validation result of every spec version, sorted by
+                  version. Entries of versions removed from spec are dropped.
+                items:
+                  description: SkillVersionStatus records the pre-mount validation
+                    outcome of one version's image.
+                  properties:
+                    image:
+                      description: |-
+                        image is the digest-pinned image the result applies to. A result whose
+                        image differs from the spec (version removed then re-added) is ignored.
+                      type: string
+                    lastValidated:
+                      description: lastValidated is when the current result was recorded.
+                      format: date-time
+                      type: string
+                    message:
+                      description: message is a human-readable diagnostic for an Invalid
+                        or Pending state.
+                      type: string
+                    reason:
+                      description: |-
+                        reason is a machine-readable CamelCase code for an Invalid or Pending state
+                        (for example ValidationQueued, ValidationRunning, MissingPullCredentials,
+                        InvalidSkill, LimitExceeded, ImagePullFailed, ValidationError).
+                      type: string
+                    skillName:
+                      description: |-
+                        skillName is the SKILL.md frontmatter.name (the MCP URI authority) of a
+                        Validated version, used to detect name collisions within a catalog.
+                      type: string
+                    state:
+                      description: state is the validation outcome.
+                      enum:
+                      - Pending
+                      - Validated
+                      - Invalid
+                      type: string
+                    validator:
+                      description: |-
+                        validator is the carton-server image that produced this result. Versions
+                        referenced by a SkillBinding are revalidated when the operator's server
+                        image changes; other versions keep their result.
+                      type: string
+                    version:
+                      description: version is the Skill.spec.versions key this result
+                        belongs to.
+                      type: string
+                  required:
+                  - image
+                  - state
+                  - version
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - version
+                x-kubernetes-list-type: map
+            type: object
         required:
         - spec
         type: object
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

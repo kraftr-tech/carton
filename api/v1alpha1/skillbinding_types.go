@@ -63,7 +63,7 @@ type CatalogBindingStatus struct {
 	Name string `json:"name"`
 
 	// state is the binding state for this target catalog.
-	// +kubebuilder:validation:Enum=Bound;Pending;SkillNotFound;VersionNotFound;CatalogNotFound;VersionConflict;MaxSkillsExceeded;MissingPullCredentials
+	// +kubebuilder:validation:Enum=Bound;Pending;SkillNotFound;VersionNotFound;CatalogNotFound;VersionConflict;MaxSkillsExceeded;MissingPullCredentials;AwaitingValidation;InvalidSkill;NameCollision
 	State string `json:"state"`
 
 	// reason is a machine-readable camelCase code explaining state.

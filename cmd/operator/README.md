@@ -1,7 +1,7 @@
 # carton-operator (`cmd/operator`)
 
 ## Overview
-`carton-operator` is the Kubernetes operator entrypoint binary (`package main`) that configures and runs a `sigs.k8s.io/controller-runtime` manager for `SkillCatalog` and `SkillBinding` resources in `mcp.kraftr.tech/v1alpha1`. It wires CLI flag validation, JSON structured logging to `stdout`, Kubernetes `client-go` and `mcpv1alpha1` runtime schemes, label-filtered `Deployment`, `Service`, and `Secret` caches, optional leader election, metrics/health probe servers, and the `SkillCatalogReconciler` and `SkillBindingReconciler` controllers.
+`carton-operator` is the Kubernetes operator entrypoint binary (`package main`) that configures and runs a `sigs.k8s.io/controller-runtime` manager for `SkillCatalog` and `SkillBinding` resources in `mcp.kraftr.tech/v1alpha1`. It wires CLI flag validation, JSON structured logging to `stdout`, Kubernetes `client-go` and `mcpv1alpha1` runtime schemes, label-filtered `Deployment`, `Service`, `Pod`, and `Secret` caches, optional leader election, metrics/health probe servers, and the `SkillCatalogReconciler` and `SkillBindingReconciler` controllers.
 
 ## Interface
 - **CLI Flags** (`FlagSet` `"carton-operator"`, parsed by `parseFlags` in `main.go`):
@@ -29,14 +29,14 @@
 - `run` returns `exitUsage` (`2`) on any `parseFlags` error and suppresses the `"carton-operator: ..."` `stderr` line only when `errors.Is(err, flag.ErrHelp)` (`[main.go:run]`, `[main.go:exitUsage]`).
 - `run` returns `exitError` (`1`) if `newScheme`, `getConfig`, `newManager`, or `mgr.Start(ctx)` fails, and returns `exitOK` (`0`) only when `mgr.Start(ctx)` returns `nil` (`[main.go:run]`, `[main.go:exitError]`, `[main.go:exitOK]`).
 - `newScheme` requires both `clientgoscheme.AddToScheme` and `mcpv1alpha1.AddToScheme` to succeed (`[main.go:newScheme]`).
-- `newManager` restricts the controller-runtime cache for `*appsv1.Deployment` and `*corev1.Service` to objects matching `controller.ManagedByLabel == controller.ManagedByValue`, and the `*corev1.Secret` cache to objects matching `controller.SkillPullSecretLabel == controller.SkillPullSecretLabelValue` (`[main.go:newManager]`).
-- `newManager` fixes `LeaderElectionID` to `"carton.mcp.kraftr.tech"` and the event recorder ID to `"carton-operator"`, and fails if `SkillCatalogReconciler`, `SkillBindingReconciler`, `healthz`, or `readyz` setup returns an error (`[main.go:leaderElectionID]`, `[main.go:eventRecorderID]`, `[main.go:newManager]`).
+- `newManager` restricts the controller-runtime cache for `*appsv1.Deployment`, `*corev1.Service`, `*batchv1.Job` and `*corev1.Pod` (skill validation Jobs and their pods, read for validation reports) to objects matching `controller.ManagedByLabel == controller.ManagedByValue`, and the `*corev1.Secret` cache to objects matching `controller.SkillPullSecretLabel == controller.SkillPullSecretLabelValue` (`[main.go:newManager]`).
+- `newManager` fixes `LeaderElectionID` to `"carton.mcp.kraftr.tech"` and the event recorder ID to `"carton-operator"`, and fails if `SkillCatalogReconciler`, `SkillReconciler` (with `ServerImage` set from `--server-image`), `SkillBindingReconciler`, `healthz`, or `readyz` setup returns an error (`[main.go:leaderElectionID]`, `[main.go:eventRecorderID]`, `[main.go:newManager]`).
 
 ## Side Effects
 - `parseFlags` directs `FlagSet` usage and parse error output to `stderr`, and `run` writes non-help flag errors to `stderr` (`[main.go:parseFlags]`, `[main.go:run]`).
 - `run` initializes a JSON `slog.Logger` at `slog.LevelInfo` writing to `stdout`, sets the global controller-runtime logger via `ctrl.SetLogger`, and logs startup metadata and runtime errors to `stdout` (`[main.go:run]`).
 - `newManager` binds metrics and health probe HTTP servers (unless disabled with `"0"`) with `healthz.Ping` and `readyz` (`healthz.Ping`) endpoints, configures leader election when `--leader-elect` is `true`, and creates a Kubernetes event recorder (`[main.go:newManager]`).
-- `mgr.Start(ctx)` starts Kubernetes API informer caches/watches and runs `SkillCatalogReconciler` and `SkillBindingReconciler` reconciliation loops (`[main.go:run]`).
+- `mgr.Start(ctx)` starts Kubernetes API informer caches/watches and runs `SkillCatalogReconciler`, `SkillReconciler` and `SkillBindingReconciler` reconciliation loops (`[main.go:run]`).
 - `main` installs OS signal handlers via `ctrl.SetupSignalHandler()`, loads Kubernetes REST config via `ctrl.GetConfig`, and terminates the process via `os.Exit` (`[main.go:main]`).
 
 ## Verification

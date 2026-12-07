@@ -45,8 +45,31 @@ type ResolvedSkill struct {
 	SourceBinding  string
 	ImageReference string
 	MountPath      string
+	// FrontmatterName is the validated SKILL.md frontmatter.name.
+	FrontmatterName string
 	// PullSecrets are the Skill.spec.imagePullSecrets names to add to the pod.
 	PullSecrets []string
+}
+
+// ValidationDetail records a SkillBinding skipped because its (Skill, version)
+// is not Validated yet (Pending) or failed validation (Invalid).
+type ValidationDetail struct {
+	BindingName string
+	SkillName   string
+	Version     string
+	Reason      string
+	Message     string
+}
+
+// NameCollisionDetail records a SkillBinding skipped because its validated
+// frontmatter.name is already served by another Skill in the catalog.
+type NameCollisionDetail struct {
+	BindingName     string
+	SkillName       string
+	Version         string
+	FrontmatterName string
+	WinningSkill    string
+	WinningBinding  string
 }
 
 // ConflictDetail records a SkillBinding whose requested version conflicted with
@@ -87,6 +110,13 @@ type ResolutionResult struct {
 	// They are excluded before conflict and capacity checks, so they neither
 	// claim the Skill nor consume a maxSkills slot.
 	CredentialIssues []CredentialIssue
+	// AwaitingValidation and Invalid list bindings whose version is not
+	// Validated. Like credential issues, they claim nothing.
+	AwaitingValidation []ValidationDetail
+	Invalid            []ValidationDetail
+	// NameCollisions lists bindings excluded because their frontmatter.name is
+	// already claimed by an earlier-ordered binding of another Skill.
+	NameCollisions []NameCollisionDetail
 }
 
 // VolumeNameForSkill returns a deterministic, collision-free DNS-1123 label
@@ -128,6 +158,7 @@ func ResolveForCatalog(
 	slices.SortFunc(matching, compareBindings)
 
 	acceptedBySkill := make(map[string]ResolvedSkill)
+	acceptedByFrontmatter := make(map[string]ResolvedSkill)
 	seenMissingSkills := make(map[string]struct{})
 	seenMissingVersions := make(map[string]struct{})
 
@@ -164,6 +195,23 @@ func ResolveForCatalog(
 			continue
 		}
 
+		vs := ValidationFor(skill, version, imageRef)
+		switch {
+		case vs == nil || vs.State == SkillVersionPending:
+			d := ValidationDetail{BindingName: b.Name, SkillName: skillName, Version: version}
+			if vs != nil {
+				d.Reason, d.Message = vs.Reason, vs.Message
+			}
+			res.AwaitingValidation = append(res.AwaitingValidation, d)
+			continue
+		case vs.State == SkillVersionInvalid:
+			res.Invalid = append(res.Invalid, ValidationDetail{
+				BindingName: b.Name, SkillName: skillName, Version: version,
+				Reason: vs.Reason, Message: vs.Message,
+			})
+			continue
+		}
+
 		if existing, exists := acceptedBySkill[skillName]; exists {
 			if existing.Version == version {
 				// Idempotent union: keep earliest SourceBinding.
@@ -179,6 +227,18 @@ func ResolveForCatalog(
 			continue
 		}
 
+		if winner, taken := acceptedByFrontmatter[vs.SkillName]; taken {
+			res.NameCollisions = append(res.NameCollisions, NameCollisionDetail{
+				BindingName:     b.Name,
+				SkillName:       skillName,
+				Version:         version,
+				FrontmatterName: vs.SkillName,
+				WinningSkill:    winner.SkillName,
+				WinningBinding:  winner.SourceBinding,
+			})
+			continue
+		}
+
 		if len(acceptedBySkill) >= maxSkills {
 			res.Overflowed = append(res.Overflowed, OverflowDetail{
 				BindingName: b.Name,
@@ -187,14 +247,17 @@ func ResolveForCatalog(
 			continue
 		}
 
-		acceptedBySkill[skillName] = ResolvedSkill{
-			SkillName:      skillName,
-			Version:        version,
-			SourceBinding:  b.Name,
-			ImageReference: imageRef,
-			MountPath:      skillsMountPrefix + skillName,
-			PullSecrets:    pullSecretNames(skill),
+		resolved := ResolvedSkill{
+			SkillName:       skillName,
+			Version:         version,
+			SourceBinding:   b.Name,
+			ImageReference:  imageRef,
+			MountPath:       skillsMountPrefix + skillName,
+			FrontmatterName: vs.SkillName,
+			PullSecrets:     pullSecretNames(skill),
 		}
+		acceptedBySkill[skillName] = resolved
+		acceptedByFrontmatter[vs.SkillName] = resolved
 	}
 
 	if len(acceptedBySkill) > 0 {
@@ -211,6 +274,30 @@ func ResolveForCatalog(
 	slices.Sort(res.MissingVersions)
 
 	return res
+}
+
+// Skill version validation states (Skill.status.versions[].state).
+const (
+	SkillVersionPending   = "Pending"
+	SkillVersionValidated = "Validated"
+	SkillVersionInvalid   = "Invalid"
+)
+
+// ValidationFor returns the validation result recorded for version when it
+// applies to imageRef, or nil when there is none. A Validated result without a
+// skillName is treated as Pending, since collisions cannot be checked.
+func ValidationFor(skill *v1alpha1.Skill, version, imageRef string) *v1alpha1.SkillVersionStatus {
+	for i := range skill.Status.Versions {
+		vs := &skill.Status.Versions[i]
+		if vs.Version != version || vs.Image != imageRef {
+			continue
+		}
+		if vs.State == SkillVersionValidated && vs.SkillName == "" {
+			return nil
+		}
+		return vs
+	}
+	return nil
 }
 
 func pullSecretNames(skill *v1alpha1.Skill) []string {

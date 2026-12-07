@@ -147,6 +147,15 @@ spec:
 EOF
 ```
 
+Before mounting `1.0.0`, the operator validates it in a short-lived Job (`hello-carton-validate-<hash>`) that runs `carton-server validate` against the image alone. The result lands on the `Skill` within seconds, and the Job is then deleted:
+
+```bash
+kubectl -n platform-skills get skills
+kubectl -n platform-skills get skill hello-carton -o jsonpath='{.status.versions}'
+```
+
+Expect `VALIDATED 1/1` and an entry with `state: Validated` and `skillName: hello-carton` (the `SKILL.md` `frontmatter.name`). Until then the binding reports `AwaitingValidation`.
+
 Wait for the catalog Deployment, which the operator names after the `SkillCatalog`:
 
 ```bash
@@ -215,11 +224,13 @@ kubectl -n platform-skills patch skillbinding hello-carton-local-dev --type=merg
 kubectl -n platform-skills rollout status deployment/local-dev
 ```
 
+`1.1.0` is validated as soon as it is added to the `Skill` (check `kubectl -n platform-skills get skill hello-carton -o jsonpath='{.status.versions}'`), so the binding update mounts it without waiting. A mistyped digest shows up there as `Invalid` (`ImagePullFailed`) after the Job's 300-second deadline, before anyone binds it.
+
 Restart the `port-forward` after the rollout: the tunnel is bound to the old pod.
 
-### Check readiness gating with a malformed skill
+### Check pre-mount validation with a malformed skill
 
-Push an image whose `SKILL.md` has no frontmatter, bind it to the same catalog, and watch the rollout stall. The surge pod reports `/readyz` `503` while the existing pod keeps serving:
+Push an image whose `SKILL.md` has no frontmatter and bind it to the same catalog. Its validation Job rejects it before any catalog pod mounts it, so the Deployment is not touched:
 
 ```bash
 mkdir -p /tmp/broken-skill && echo 'no frontmatter' > /tmp/broken-skill/SKILL.md
@@ -242,13 +253,25 @@ spec:
   catalogRefs: [{name: local-dev}]
 EOF
 
-kubectl -n platform-skills get pods -l app.kubernetes.io/instance=local-dev
-kubectl -n platform-skills logs -l app.kubernetes.io/instance=local-dev --tail=50 | grep 'skill quarantined'
+kubectl -n platform-skills get skills,skillbindings,skillcatalogs
+kubectl -n platform-skills get skill broken -o jsonpath='{.status.versions[0]}'
 ```
 
-Expect one `1/1` pod (the previous ReplicaSet, still serving) and one `0/1` pod whose log shows `"reason":"invalid_skill","sub_reason":"invalid_frontmatter"`. The `SkillCatalog` stays `Ready` because the old pod is healthy; `kubectl describe skillcatalog local-dev` reports the stalled rollout only once the Deployment's progress deadline (`600s` by default) expires.
+Expect `broken` with `VALIDATED 0/1` and an entry `state: Invalid`, `reason: InvalidSkill` whose message names the frontmatter error; the `broken-local-dev` binding in `InvalidSkill` (`READY False`); and the catalog still `READY True`, `HEALTH InvalidSkill`, serving `hello-carton` from its existing pod.
 
-Delete the `broken-local-dev` binding to recover. The [SRE Triage Runbook](../README.md#sre-triage-runbook) covers the other conditions (`VersionConflict`, `MaxSkillsExceeded`, `ImagePullBackOff`).
+Delete the `broken-local-dev` binding to recover. The [SRE Triage Runbook](../README.md#sre-triage-runbook) covers the other conditions (`AwaitingValidation`, `NameCollision`, `VersionConflict`, `MaxSkillsExceeded`, `ImagePullBackOff`).
+
+### Check frontmatter name collisions
+
+Build a second skill whose `SKILL.md` keeps `name: hello-carton`, publish it as `Skill/hello-carton2` and bind it to `local-dev`. Both images validate on their own, but the catalog already serves `hello-carton` from the earlier binding, so the new binding reports `NameCollision` naming the winner, the catalog reports `HEALTH NameCollision`, and nothing is mounted:
+
+```bash
+kubectl -n platform-skills get skillbindings
+kubectl -n platform-skills get skillcatalog local-dev \
+  -o jsonpath='{range .status.boundSkills[*]}{.name}@{.version} -> {.skillName}{"\n"}{end}'
+```
+
+Publishing a new version with a distinct `frontmatter.name` and moving the binding to it resolves the collision.
 
 ## 9. Iterate on the operator or server
 
@@ -264,6 +287,8 @@ kubectl -n platform-skills rollout restart deployment/local-dev
 ```
 
 Because the tag stays `:dev`, Kubernetes does not see a spec change; the `rollout restart` makes the pods pick up the newly loaded image.
+
+Bound skill versions are revalidated only when the operator's `--server-image` string changes, so a rebuilt `carton-server:dev` keeps earlier results. To force revalidation after changing validation rules, clear the results: `kubectl -n platform-skills patch skill <name> --subresource=status --type=merge -p '{"status":{"versions":null}}'`.
 
 After changing CRD types, run `task generate manifests install` before redeploying.
 

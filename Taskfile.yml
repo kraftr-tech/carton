@@ -9,7 +9,7 @@ vars:
     sh: git describe --tags --always --dirty 2>/dev/null || echo dev
   LDFLAGS: -s -w -X main.version={{.VERSION}}
   # Unit-test package roots.
-  UNIT_PKG_RE: /internal/(skills|mcpserver|httpserver|controller)(/|$)
+  UNIT_PKG_RE: /internal/(skills|mcpserver|httpserver|controller|validation)(/|$)
   SAMPLE_SKILLS_DIR: examples/skills
 
 tasks:
