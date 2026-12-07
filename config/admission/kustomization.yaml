@@ -1,0 +1,14 @@
+# ValidatingAdmissionPolicies enforcing referential integrity between Carton
+# objects (no webhook). See docs/designs/carton.md, "Lifecycle Events &
+# Serving Continuity".
+resources:
+- skill_in_use.yaml
+- skill_version_in_use.yaml
+- binding_version.yaml
+- binding_version_conflict.yaml
+- binding_capacity.yaml
+- catalog_capacity.yaml
+- pull_secret_in_use.yaml
+
+configurations:
+- kustomizeconfig.yaml

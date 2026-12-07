@@ -1,0 +1,52 @@
+# Rejects two SkillBindings of the same Skill targeting a common catalog with
+# different versions. On update, only a conflict the request introduces is
+# rejected, so a conflicting binding can always be edited out of conflict.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: binding-version-conflict
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: mcp.kraftr.tech/v1alpha1
+    kind: SkillBinding
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [CREATE, UPDATE]
+      resources: [skillbindings]
+  variables:
+  - name: terminating
+    # Namespace deletion must never be blocked.
+    expression: "has(namespaceObject.status) && has(namespaceObject.status.phase) && namespaceObject.status.phase == 'Terminating'"
+  - name: sibling
+    expression: >-
+      params.metadata.name != object.metadata.name &&
+      params.spec.skillRef.name == object.spec.skillRef.name
+  - name: conflicts
+    expression: >-
+      variables.sibling &&
+      params.spec.skillRef.version != object.spec.skillRef.version &&
+      params.spec.catalogRefs.exists(p, object.spec.catalogRefs.exists(o, o.name == p.name))
+  - name: conflicted
+    expression: >-
+      oldObject != null && variables.sibling &&
+      params.spec.skillRef.version != oldObject.spec.skillRef.version &&
+      params.spec.catalogRefs.exists(p, oldObject.spec.catalogRefs.exists(o, o.name == p.name))
+  validations:
+  - expression: "variables.terminating || !variables.conflicts || variables.conflicted"
+    messageExpression: "'SkillBinding ' + params.metadata.name + ' already binds Skill ' + params.spec.skillRef.name + ' version ' + params.spec.skillRef.version + ' to a common catalog; use the same version or update that binding'"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: binding-version-conflict
+spec:
+  policyName: binding-version-conflict
+  validationActions: [Deny]
+  paramRef:
+    # Every object of paramKind in the request's namespace; results are ANDed.
+    selector: {}
+    parameterNotFoundAction: Allow

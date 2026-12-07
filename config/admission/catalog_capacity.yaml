@@ -1,0 +1,33 @@
+# Rejects lowering SkillCatalog.spec.maxSkills below the number of skills it
+# currently mounts. Unbind skills first.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: catalog-capacity
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [UPDATE]
+      resources: [skillcatalogs]
+  variables:
+  - name: newMax
+    expression: "has(object.spec.maxSkills) ? object.spec.maxSkills : 25"
+  - name: oldMax
+    expression: "has(oldObject.spec.maxSkills) ? oldObject.spec.maxSkills : 25"
+  - name: bound
+    expression: "has(oldObject.status) && has(oldObject.status.boundSkillCount) ? oldObject.status.boundSkillCount : 0"
+  validations:
+  - expression: "variables.newMax >= variables.oldMax || variables.newMax >= variables.bound"
+    messageExpression: "'SkillCatalog ' + object.metadata.name + ' mounts ' + string(variables.bound) + ' skills; maxSkills cannot be lowered below that'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: catalog-capacity
+spec:
+  policyName: catalog-capacity
+  validationActions: [Deny]

@@ -1,0 +1,49 @@
+# Rejects targeting a SkillCatalog that already mounts maxSkills skills, unless
+# it already mounts this Skill. Uses SkillCatalog.status, which lags behind
+# pending bindings: the operator stays authoritative (MaxSkillsExceeded).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: binding-capacity
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: mcp.kraftr.tech/v1alpha1
+    kind: SkillCatalog
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [CREATE, UPDATE]
+      resources: [skillbindings]
+  variables:
+  - name: terminating
+    # Namespace deletion must never be blocked.
+    expression: "has(namespaceObject.status) && has(namespaceObject.status.phase) && namespaceObject.status.phase == 'Terminating'"
+  - name: newlyTargeted
+    expression: >-
+      object.spec.catalogRefs.exists(r, r.name == params.metadata.name) &&
+      (oldObject == null || !oldObject.spec.catalogRefs.exists(r, r.name == params.metadata.name))
+  - name: maxSkills
+    expression: "has(params.spec.maxSkills) ? params.spec.maxSkills : 25"
+  - name: full
+    expression: >-
+      has(params.status) && has(params.status.boundSkillCount) &&
+      params.status.boundSkillCount >= variables.maxSkills &&
+      !(has(params.status.boundSkills) && params.status.boundSkills.exists(b, b.name == object.spec.skillRef.name))
+  validations:
+  - expression: "variables.terminating || !variables.newlyTargeted || !variables.full"
+    messageExpression: "'SkillCatalog ' + params.metadata.name + ' already mounts ' + string(params.status.boundSkillCount) + ' skills (maxSkills ' + string(variables.maxSkills) + ')'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: binding-capacity
+spec:
+  policyName: binding-capacity
+  validationActions: [Deny]
+  paramRef:
+    # Every object of paramKind in the request's namespace; results are ANDed.
+    selector: {}
+    parameterNotFoundAction: Allow

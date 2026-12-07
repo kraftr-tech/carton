@@ -1,0 +1,36 @@
+# Rejects deleting a Skill still referenced by a SkillBinding.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: skill-in-use
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: mcp.kraftr.tech/v1alpha1
+    kind: SkillBinding
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [DELETE]
+      resources: [skills]
+  variables:
+  - name: terminating
+    # Namespace deletion must never be blocked.
+    expression: "has(namespaceObject.status) && has(namespaceObject.status.phase) && namespaceObject.status.phase == 'Terminating'"
+  validations:
+  - expression: "variables.terminating || params.spec.skillRef.name != oldObject.metadata.name"
+    messageExpression: "'Skill ' + oldObject.metadata.name + ' is referenced by SkillBinding ' + params.metadata.name + '; delete or update the binding first'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: skill-in-use
+spec:
+  policyName: skill-in-use
+  validationActions: [Deny]
+  paramRef:
+    # Every object of paramKind in the request's namespace; results are ANDed.
+    selector: {}
+    parameterNotFoundAction: Allow

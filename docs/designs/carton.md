@@ -46,7 +46,7 @@ Moving skill governance into Kubernetes introduces two additional architectural 
 
 The following capabilities are out of scope for MVP v1:
 
-*   **Kubernetes Admission Validation Webhooks**: Validating admission webhooks (including blocking removal or reuse of bound versions) are deferred to post-v1. Skill content is instead validated asynchronously before it is mounted (see [Pre-Mount Skill Validation](#d-pre-mount-skill-validation)); content scanning beyond SEP-2640 rules (malware, secrets, policy linting) stays out of scope.
+*   **Kubernetes Admission Validation Webhooks**: Validating admission webhooks are deferred to post-v1. Referential integrity (deleting a referenced `Skill`, version or pull Secret; conflicting or over-capacity bindings) is enforced with `ValidatingAdmissionPolicy` instead (see [Lifecycle Events & Serving Continuity](#e-lifecycle-events--serving-continuity)). Skill content is instead validated asynchronously before it is mounted (see [Pre-Mount Skill Validation](#d-pre-mount-skill-validation)); content scanning beyond SEP-2640 rules (malware, secrets, policy linting) stays out of scope.
 *   **External Network Exposure Management**: Provisioning `Ingress`, `LoadBalancer`, `NetworkPolicy`, or Gateway API `HTTPRoute` resources is out of scope for the operator; it creates only a `ClusterIP` `Service` per `SkillCatalog`.
 *   **Skill Authoring & Build Pipelines**: Authoring tools, CI workflows that build or sign OCI skill images, and upstream Git source management are permanently out of scope; Carton handles distribution only.
 *   **MCP Endpoint Authentication & Authorization**: MCP Streamable HTTP endpoints are unauthenticated cluster-internal `ClusterIP` Services in v1; AuthN/AuthZ is deferred to v2.
@@ -56,7 +56,7 @@ The following capabilities are out of scope for MVP v1:
 
 ## Open Questions
 
-None.
+None. Lifecycle decisions are recorded in [Lifecycle Events & Serving Continuity](#e-lifecycle-events--serving-continuity).
 
 ## Critical User Journeys (CUJs)
 
@@ -88,9 +88,10 @@ None.
     *   (d) A bound `Skill` OCI image is malformed (missing/invalid `SKILL.md` frontmatter, > 512 files, > 16 MiB, or excessive directory depth or entry count).
     *   (e) Two distinct `Skill` CRs bound to the same `SkillCatalog` contain OCI images declaring the same `SKILL.md` frontmatter `name`.
 *   **Then**:
+    *   For (a), (b) and (c), the API server rejects the request through the `carton-binding-capacity`, `carton-binding-version-conflict` and `carton-skill-version-in-use` admission policies, with a message naming the conflicting object. The rules below apply when two concurrent requests bypass those checks.
     *   On overflow (a), the operator refuses to exceed `maxSkills` (selecting up to 25 skills deterministically by `(binding.creationTimestamp, binding.metadata.name)`) and marks `MaxSkillsExceeded` on `SkillCatalog.status` and the affected `SkillBinding.status` target.
     *   On a same-`Skill` version conflict (b), the operator resolves deterministically by `(binding.creationTimestamp, binding.metadata.name)` and marks the losing binding `VersionConflict` (naming the winning `sourceBinding`) before touching the `Deployment`.
-    *   On removal of a bound version (c), the operator marks the referencing `SkillBinding` target `VersionNotFound`, marks `SkillCatalog.status` `Degraded=True` (`UnresolvedBindings`), emits a `Warning` Event, and removes that volume from the `SkillCatalog` `Deployment` on reconcile.
+    *   On removal of a bound version (c), the operator marks the referencing `SkillBinding` target `VersionNotFound`, marks `SkillCatalog.status` `Degraded=True` (`UnresolvedBindings`), emits a `Warning` Event, and keeps serving the last mounted version (see [Lifecycle Events & Serving Continuity](#e-lifecycle-events--serving-continuity)).
     *   On a malformed skill (d), the operator's validation `Job` for that `(Skill, version)` reports it `Invalid` on `Skill.status.versions[]` before any catalog mounts it; referencing bindings report `InvalidSkill` with the rule violated, the catalog marks `Degraded=True` (`InvalidSkill`), and its `Deployment` is not touched.
     *   On a frontmatter `name` collision (e), the catalog resolver, which knows every validated version's `frontmatter.name`, keeps the first-ordered binding by `(binding.creationTimestamp, binding.metadata.name)` and excludes the later one before mounting: the later binding reports `NameCollision` naming the winner, the catalog marks `Degraded=True` (`NameCollision`), and the skill already served keeps being served.
     *   As a defense in depth, if a malformed or colliding skill still reaches a pod (for example a validator bug), `carton-server` quarantines the invalid skill or **both** colliding skills, sets `carton_skills_quarantined{reason}`, logs structured error details naming every quarantined mount directory and rule violated, and returns `503` on `/readyz`—halting the `maxUnavailable: 0` rollout on the surge pod while keeping existing healthy replicas serving and surfacing `RolloutStalled` on `SkillCatalog.status`.
@@ -152,7 +153,7 @@ The system (**Carton**, `github.com/kraftr-tech/carton`) is structured as a sing
 
 ### 2. Custom Resource Definitions (`mcp.kraftr.tech/v1alpha1`)
 
-All three CRDs are namespace-scoped in MVP v1 and rely solely on built-in Kubernetes CRD OpenAPI v3 schemas and CEL validation (no validating admission webhooks).
+All three CRDs are namespace-scoped in MVP v1 and rely on built-in Kubernetes CRD OpenAPI v3 schemas and CEL validation, plus `ValidatingAdmissionPolicy` objects for cross-object rules (no validating admission webhooks).
 
 #### A. `Skill`
 
@@ -192,7 +193,7 @@ status:
 
 *   **OpenAPI & CEL Guarantees Without Webhooks**:
     *   `versions` is a map-keyed list (`version` unique, 1 to 50 items) with constrained version characters (compatible with `--field-selector`) and OpenAPI digest validation enforcing `@sha256:<64 hex>` (disallowing mutable tags and whitespace).
-    *   A CRD CEL transition rule forbids changing `image` for an existing `version` key in a single update. Removing any version entry is allowed in v1 so publishers can prune unused versions; any referencing binding transitions to `VersionNotFound` and the target catalog marks `Degraded=True` (`UnresolvedBindings`) (see [Risks & Limits](#risks--limits) for the v1 two-step remove-then-re-add caveat).
+    *   A CRD CEL transition rule forbids changing `image` for an existing `version` key in a single update. Publishers can prune unreferenced versions; removing a version still referenced by a `SkillBinding` is rejected by the `carton-skill-version-in-use` admission policy (see [Lifecycle Events & Serving Continuity](#e-lifecycle-events--serving-continuity), and [Risks & Limits](#risks--limits) for the remove-then-re-add caveat on unreferenced versions).
     *   Because all images are digest-pinned, the operator always configures `pullPolicy: IfNotPresent` on generated OCI Image Volumes; `Skill` exposes no mutable `imagePullPolicy` field.
 *   **Registry Credentials Follow the Skill**: The registry is a property of the published `Skill`, not of the catalog serving it, so `Skill.spec.imagePullSecrets` (max `8`) names the `kubernetes.io/dockerconfigjson` Secrets that cover its images. See [Skill Registry Credentials](#skill-registry-credentials).
 *   **Unidirectional State**: `Skill` never tracks referencing `SkillCatalog` or `SkillBinding` objects, avoiding bidirectional write contention. `status.versions[]` only records facts about each version's image (validation outcome and `frontmatter.name`), which are independent of where the version is bound.
@@ -359,6 +360,89 @@ Kubelet pulls skill images (OCI Image Volumes) with the pod's `imagePullSecrets`
     *   **Defense in depth only**: Startup validation in `carton-server` stays authoritative at runtime; validation `Job`s can only keep bad content from being mounted, never make the server accept it.
 *   **Alternatives considered**: Validating only versions referenced by a `SkillBinding` (fewer pulls, but a broken version is only discovered when someone binds it, and every new binding waits for a Job); a `validate-skills` init container in catalog pods (reports details, but only after the skill is mounted, so the rollout still stalls and later changes still queue; it also repeats validation in every replica); one validation per `SkillBinding` (repeats work for every binding of the same immutable image); quarantining both colliding skills at runtime (evicts the skill already served instead of rejecting the newcomer).
 
+#### E. Lifecycle Events & Serving Continuity
+
+Resolution is stateless: every reconcile recomputes the mounted set from `SkillBinding`, `Skill`, `Secret` and `SkillCatalog` objects. Without further rules, **any missing link unmounts a skill that is currently served**, whether someone asked for it (unbinding) or not (a version pruned, a Skill deleted by mistake, a Secret rotated). The design therefore rejects as many harmful requests as possible at admission, and keeps serving through the failures that admission cannot see.
+
+**Principles**
+
+*   **P1 — Reject at admission what can be checked synchronously**: Following the CRD CEL immutability rules, requests that would break a reference held by a `SkillBinding` are refused by the API server with an explicit message, using `ValidatingAdmissionPolicy` (CEL, GA since Kubernetes 1.30, no webhook to operate). Skill *content* is never checked at admission: it is only validated by [validation `Job`s](#d-pre-mount-skill-validation), because pulling and indexing images synchronously is too costly.
+*   **P2 — Dangling references are allowed where Kubernetes allows them**: Like a `RoleBinding` whose `ServiceAccount` or `Role` does not exist (yet), a `SkillBinding` may reference a `SkillCatalog` or a `Skill` that does not exist, so manifests can be applied in any order (GitOps, `kubectl apply -f dir/`). Deleting a `SkillCatalog` targeted by bindings is allowed; the bindings report `CatalogNotFound`.
+*   **P3 — Explicit intent only**: A served skill stops being served only through an explicit action: deleting or unbinding the `SkillBinding`, removing the catalog from `catalogRefs`, deleting the `SkillCatalog`. Asynchronous failures that admission cannot see (a version still `Pending`, credentials broken after the fact, a race between two requests) keep the last served version and report `Degraded`.
+*   **P4 — Last-known-good from observed state**: The version kept under P3 is read from the owned `Deployment` (observed state, annotated with the source binding, version, digest and pull Secrets of each mounted skill), never from `SkillCatalog.status`, so it survives status loss and operator restarts. A retained skill keeps claiming its Skill name, `frontmatter.name` and `maxSkills` slot before any new claim.
+*   **P5 — No silent identity change**: When the `skill://<frontmatter.name>` URI switches to another `Skill`, the catalog emits a `Warning` Event naming the old and new Skill and digest.
+
+**Admission policies (`config/admission/`, shipped and removed with the operator)**
+
+A policy with `paramKind` set to a Carton CRD and `paramRef.selector: {}` is evaluated once per object of that kind in the request's namespace, and the request is admitted only if every evaluation passes. This expresses "no object references this" (universal checks) but not "an object named X exists" (existential checks), nor rules joining two kinds of objects.
+
+| Policy | Matches | Params | Rejects when |
+| :--- | :--- | :--- | :--- |
+| `carton-skill-in-use` | `skills` `DELETE` | `SkillBinding` | a binding references the Skill. |
+| `carton-skill-version-in-use` | `skills` `UPDATE` | `SkillBinding` | a binding references a version removed from `spec.versions`. |
+| `carton-binding-version` | `skillbindings` `CREATE`, `UPDATE` | `Skill` | the referenced Skill exists but does not declare the version, or records it as `Invalid` in `status.versions`. |
+| `carton-binding-version-conflict` | `skillbindings` `CREATE`, `UPDATE` | `SkillBinding` | another binding of the same Skill targets a common catalog with a different version. |
+| `carton-binding-capacity` | `skillbindings` `CREATE`, `UPDATE` | `SkillCatalog` | a targeted catalog has `status.boundSkillCount >= maxSkills` and does not already mount the Skill. |
+| `carton-catalog-capacity` | `skillcatalogs` `UPDATE` | none | `spec.maxSkills` is lowered below `status.boundSkillCount`. |
+| `carton-pull-secret-in-use` | `secrets` `DELETE`, `UPDATE` (`objectSelector` on `mcp.kraftr.tech/skill-pull-secret=true`) | `Skill` | a Skill lists the Secret in `imagePullSecrets` and the request deletes it or removes the opt-in label. |
+
+*   Policies with params skip requests whose namespace is terminating (`namespaceObject.status.phase == 'Terminating'`), so namespace deletion is never blocked, and use `parameterNotFoundAction: Allow` (no params, nothing to protect). Bindings use `validationActions: [Deny]`; administrators can switch a binding to `[Warn, Audit]` as a break-glass.
+*   Updates are only checked for what they change: `carton-binding-version` checks a changed `skillRef.version`, `carton-binding-version-conflict` rejects only a conflict the request introduces, and `carton-binding-capacity` checks only newly targeted catalogs. A binding left in an inconsistent state by a race can therefore always be edited back.
+*   Policies on Carton resources use `failurePolicy: Fail`; `carton-pull-secret-in-use` uses `Ignore`, so a policy error (for example the `Skill` CRD being removed first during uninstall) never blocks Secret writes.
+*   Policies use the CEL variable `params` (one param object per evaluation) and are type-checked against the CRD schemas by the API server (`status.typeChecking`).
+*   Upgrading duplicate bindings of the same Skill on one catalog (CUJ 2) requires deleting the duplicates first, since moving one of them alone creates a conflict.
+*   **Limits**: Params are read from the API server's informer cache, so two concurrent requests (for example creating a binding while removing its version) can both pass; capacity checks use `SkillCatalog.status`, which lags behind pending bindings. The resolver stays authoritative and P3 covers the gap.
+*   **Not covered without a webhook (deferred to v2)**: a binding to a Skill or catalog that does not exist (allowed by P2); a `frontmatter.name` collision (joins the bound version's `status.versions[].skillName` with the skills served by each targeted catalog); registry coverage by pull Secrets (requires decoding `.dockerconfigjson`, and joins a Skill with its Secrets). These remain reported on status.
+
+**Lifecycle matrix**
+
+| # | Event | Before this section | Rule |
+| :--- | :--- | :--- | :--- |
+| **Skill** | | | |
+| S1 | `Skill` created, versions declared | Every version validated by a Job (≤ 3 concurrent); no rollout until bound | Unchanged. |
+| S2 | `Skill` deleted while referenced | Accepted; **skill unmounted** | **Rejected** (`carton-skill-in-use`). |
+| S3 | `Skill` deleted, not referenced | Deleted; Jobs garbage-collected | Unchanged. |
+| S4 | Version appended | Validated eagerly; no rollout | Unchanged. |
+| S5 | Referenced version removed from `spec.versions` | **Version unmounted** (`VersionNotFound`) | **Rejected** (`carton-skill-version-in-use`); P3 covers races. |
+| S6 | Unreferenced version removed then re-added with another digest | Allowed; new digest validated | Allowed: no binding is affected; the new digest is validated before any binding can use it. |
+| S7 | `spec.imagePullSecrets` changed so the registry is no longer covered | **Unmounted** (`MissingPullCredentials`) | P3: keep serving the mounted digest; bindings `MissingPullCredentials`, catalog `Degraded`. |
+| **Validation** | | | |
+| V1 | First binding to a version still `Pending` | `AwaitingValidation`; nothing mounted | Unchanged. |
+| V2 | Binding moved to a version still `Pending` | **Previous version unmounted** | P3: previous version served until the new one is `Validated`. |
+| V3 | Binding moved to an `Invalid` version | **Previous version unmounted** | **Rejected** (`carton-binding-version`); P3 covers a version that becomes `Invalid` afterwards. |
+| V4 | Operator upgrade: new validator rejects a mounted version | Revalidated; becomes `Invalid`; unmounted | Unchanged: the new `carton-server` would quarantine it at startup anyway. Documented as an upgrade risk; a pre-upgrade check is deferred to v2. |
+| V5 | Validation pod never scheduled (`ResourceQuota`, `LimitRange`, no node) | **Misreported as `ImagePullFailed`** | Fix: report `ValidationNotScheduled` and retry like `ImagePullFailed`. |
+| V6 | Validation pod evicted or node lost | Retried (`backoffLimit: 2`), then `ValidationError` | Job `podFailurePolicy` ignores `DisruptionTarget` failures. |
+| **SkillBinding** | | | |
+| B1 | Binding created or moved to a valid version | Resolved; mounted once validated | Unchanged, subject to the binding policies. |
+| B2 | Binding deleted | Unmounted | Unchanged (explicit). |
+| B3 | `catalogRefs` entry removed | Unmounted from that catalog | Unchanged (explicit). |
+| B4 | Binding to a missing Skill or catalog | `SkillNotFound` / `CatalogNotFound` | Unchanged (P2). |
+| B5 | Binding creating a `VersionConflict` | Later binding excluded | **Rejected** (`carton-binding-version-conflict`); resolver unchanged for races. |
+| B6 | Binding exceeding `maxSkills` | Later binding excluded (`MaxSkillsExceeded`) | **Rejected** (`carton-binding-capacity`); resolver unchanged for races. |
+| B7 | Winner of a `NameCollision` unbound | Waiting binding served under the same `skill://` name | Allowed (the waiting binding is explicit) with a `Warning` Event (P5). |
+| B8 | Older binding edited to a version whose `frontmatter.name` collides | **Preempts the skill currently served** | P4: retained skills win over later claims; the edited binding reports `NameCollision`. |
+| **SkillCatalog** | | | |
+| C1 | `SkillCatalog` deleted while targeted | Deployment and Service garbage-collected; bindings `CatalogNotFound` | Unchanged (P2). |
+| C2 | `maxSkills` lowered | Latest bindings **unmounted** | **Rejected** below `status.boundSkillCount` (`carton-catalog-capacity`). |
+| C3 | `replicas`, `imagePullSecrets` or `server.resources` changed | Scaled or rolled | Unchanged. |
+| **Secrets & registry** | | | |
+| R1 | Referenced pull Secret deleted or unlabeled | **Unmounted** (`MissingPullCredentials`) | **Rejected** (`carton-pull-secret-in-use`); rotate by updating the Secret in place. |
+| R2 | Pull Secret updated so it no longer covers the registry | **Unmounted** | P3: keep serving; `MissingPullCredentials`, catalog `Degraded`. |
+| R3 | Credentials expired, or image deleted from the registry after validation | Running pods unaffected; new or rescheduled pods `ImagePullBackOff` | Unchanged; surfaces as `RolloutStalled` or unavailable replicas. |
+| **Operator & cluster** | | | |
+| O1 | Operator down | Nothing reconciled; serving continues; admission policies still enforced by the API server | Unchanged. |
+| O2 | `--server-image` changed | All catalogs roll; referenced versions revalidated | Unchanged; see V4. |
+| O3 | Operator uninstalled | Nothing blocks | Unchanged: no finalizers; the admission policies are removed with the operator. |
+| O4 | Namespace deleted | Everything deleted | Unchanged: policies skip terminating namespaces. |
+
+**Implementation of P3/P4**
+
+*   `reconcileDeployment` annotates the pod template with the mounted set (`skill name -> sourceBinding, version, digest, pull Secrets`).
+*   `ResolveForCatalog` takes that set as input. A binding that still targets the catalog but whose desired version is excluded for an asynchronous reason (rows S7, V2, B8, R2, and races on rejected rows) keeps its previously mounted entry, flagged `Retained`, which claims its Skill name, `frontmatter.name` and `maxSkills` slot before any new claim.
+*   `SkillCatalog.status.boundSkills[]` gains `retained` and `retainedReason`; the binding target reports its real state (for example `AwaitingValidation`) with a message naming the version still served; `Degraded` gains `RetainedSkills` (lowest precedence).
+*   Resolution stays deterministic for a given observed `Deployment`, and restart-safe because the `Deployment` is the source of truth for what is served.
+
 ### 4. Common Go MCP Server Architecture (`cmd/server`)
 
 `carton-server` has zero Kubernetes API dependencies, zero RBAC permissions (`automountServiceAccountToken: false`), runs as non-root (`65532:65532`) with a read-only root filesystem, and separates concerns across three internal packages:
@@ -453,7 +537,7 @@ Built on `github.com/modelcontextprotocol/go-sdk` using typed custom method hand
 
 *   **Pros**: A validating admission webhook could reject malformed OCI images or deletion of bound versions at `kubectl apply` time; returning `/readyz = 200 OK` on partial quarantine allows cold-starting a brand-new catalog containing one broken skill alongside healthy ones.
 *   **Cons**: Downloading and hashing 16 MiB / 512 files inside a synchronous admission webhook risks 10–30s API server timeouts, OOM kills, and cluster write outages during registry outages or latency spikes. Allowing partial-quarantine pods to pass `/readyz` defeats `maxUnavailable: 0` rollout protection: upgrading an active skill to a malformed image or binding a colliding skill CR passes `/readyz`, terminates healthy prior replicas, and silently drops active production skills.
-*   **Reason for Rejection**: Admission webhooks are deferred to post-v1. Asynchronous [Pre-Mount Skill Validation](#d-pre-mount-skill-validation) keeps malformed and colliding skills out of pod specs without blocking API writes, and strict `/readyz` (`quarantinedSkills == 0`) paired with `maxUnavailable: 0, maxSurge: 1` remains the runtime backstop protecting running replicas.
+*   **Reason for Rejection**: Admission webhooks are deferred to post-v1; referential checks that need no image access (deleting a bound version) are enforced by `ValidatingAdmissionPolicy` instead. Asynchronous [Pre-Mount Skill Validation](#d-pre-mount-skill-validation) keeps malformed and colliding skills out of pod specs without blocking API writes, and strict `/readyz` (`quarantinedSkills == 0`) paired with `maxUnavailable: 0, maxSurge: 1` remains the runtime backstop protecting running replicas.
 
 ### Alternative J: CRD Naming (`McpServer` and `MCPSkillCatalog`)
 
@@ -512,8 +596,8 @@ Built on `github.com/modelcontextprotocol/go-sdk` using typed custom method hand
     *   **Risk / Limit**: Under strict `/readyz` (`quarantinedSkills == 0`), a brand-new `SkillCatalog` (with zero prior healthy replicas) containing one invalid or colliding skill stays unready, and an existing catalog's subsequent valid binding changes queue behind `RolloutStalled`.
     *   **Mitigation**: [Pre-Mount Skill Validation](#d-pre-mount-skill-validation) keeps invalid and colliding skills out of pod specs, so this only happens when runtime validation disagrees with the validation `Job`. Surge pods remain alive (no `startupProbe`) with `/metrics` (`carton_skills_quarantined`) and structured `ERROR` startup logs identifying the exact quarantined mount directory and rule violated so operators can unbind or fix it quickly.
 *   **Single-Step CEL Immutability Limitation (v1)**:
-    *   **Risk / Limit**: Because `Skill.spec.versions[]` permits deleting entries in v1 and CRD CEL compares only `oldSelf` vs. `self` on a single write, a publisher with update/delete permission on `Skill` can delete version `X` and re-add `X` with a new digest in a second write (or delete and recreate the `Skill` CR).
-    *   **Mitigation**: Restrict `Skill` write RBAC to trusted CI/publishers via the generated `skill-editor-role` and Kubernetes audit logs; defer blocking deletion or digest reuse for bound versions to the v2 validating admission webhook.
+    *   **Risk / Limit**: CRD CEL compares only `oldSelf` vs. `self` on a single write, so a publisher can delete an *unreferenced* version `X` and re-add it with a new digest in a second write (or delete and recreate an unreferenced `Skill` CR). Referenced versions and Skills cannot be removed (`carton-skill-version-in-use`, `carton-skill-in-use`).
+    *   **Mitigation**: The new digest is validated before any binding can use it, and governors pin bindings knowingly. Restrict `Skill` write RBAC to trusted CI/publishers via the generated `skill-editor-role` and Kubernetes audit logs.
 *   **Untrusted OCI Registries & Node `DiskPressure`**:
     *   **Risk / Limit**: Because kubelet pulls and unpacks OCI layers before `carton-server` enforces 16 MiB / 512-file limits, a `Skill` referencing an untrusted registry or oversized layer bomb can consume worker-node ephemeral storage (`DiskPressure`) or trigger unauthorized outbound pulls.
     *   **Mitigation**: Apply a Kubernetes native `ValidatingAdmissionPolicy` (CEL, GA in Kubernetes 1.30+, zero webhook code) restricting `Skill.spec.versions[].image` to approved internal registry prefixes, combined with registry size quotas and `Skill` write RBAC.
@@ -545,7 +629,7 @@ Built on `github.com/modelcontextprotocol/go-sdk` using typed custom method hand
 
 ## Future Improvements
 
-*   **Validating Admission Webhook (v2)**: Block removal or digest reuse of any `Skill.spec.versions[]` entry still referenced by an active `SkillBinding` (closing the v1 two-step CEL bypass and `VersionNotFound` on accidental pruning) and optionally enforce organizational registry allowlists.
+*   **Validating Admission Webhook (v2)**: Reject at admission what `ValidatingAdmissionPolicy` cannot express: bindings to a `Skill` or catalog that does not exist (if GitOps ordering allows it), `frontmatter.name` collisions, and registry coverage by pull Secrets; optionally block digest reuse of a previously published version, and check which mounted versions a new validator would reject before an operator upgrade.
 *   **OCI Image Preloading**: Evaluate a node-level image preloading strategy to reduce cold-start pull bursts and improve resilience against transient registry outages.
 *   **Endpoint Authentication & Authorization (v2)**: Add opt-in per-`SkillCatalog` OIDC/OAuth2 `net/http` middleware, policy authorization, `cacheScope: "private"` on authenticated responses (preventing shared-cache leakage), a permissive dual-mode rollout phase, and CRD API versioning / fail-closed rollback checks so older operators never silently reconcile authenticated v2 CRs back to unauthenticated mode.
 *   **Cross-Namespace Enterprise Sharing (`ClusterSkill`)**: Introduce a cluster-scoped `ClusterSkill` CRD referenced by namespaced `SkillBinding` objects (mirroring Kubernetes `ClusterRole` + `RoleBinding`), using flat prefixed pod mount paths (`/skills/ns-<name>` vs. `/skills/cluster-<name>`) to prevent collisions while preserving the flat 1-level `--skills-dir` scanner.

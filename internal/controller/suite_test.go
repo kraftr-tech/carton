@@ -102,6 +102,12 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
+	if err := installAdmissionPolicies(context.Background(), k8sClient); err != nil {
+		_ = env.Stop()
+		fmt.Fprintf(os.Stderr, "install admission policies: %v\n", err)
+		os.Exit(1)
+	}
+
 	managedSelector := labels.SelectorFromSet(labels.Set{
 		ManagedByLabel: ManagedByValue,
 	})

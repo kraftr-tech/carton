@@ -1,0 +1,8 @@
+# Keep ValidatingAdmissionPolicyBinding.spec.policyName in sync with namePrefix.
+nameReference:
+- kind: ValidatingAdmissionPolicy
+  group: admissionregistration.k8s.io
+  fieldSpecs:
+  - kind: ValidatingAdmissionPolicyBinding
+    group: admissionregistration.k8s.io
+    path: spec/policyName

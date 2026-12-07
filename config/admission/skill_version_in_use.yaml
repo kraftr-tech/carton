@@ -1,0 +1,41 @@
+# Rejects removing a Skill version still referenced by a SkillBinding.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: skill-version-in-use
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: mcp.kraftr.tech/v1alpha1
+    kind: SkillBinding
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [UPDATE]
+      resources: [skills]
+  variables:
+  - name: terminating
+    # Namespace deletion must never be blocked.
+    expression: "has(namespaceObject.status) && has(namespaceObject.status.phase) && namespaceObject.status.phase == 'Terminating'"
+  - name: removesReferencedVersion
+    expression: >-
+      params.spec.skillRef.name == object.metadata.name &&
+      oldObject.spec.versions.exists(v, v.version == params.spec.skillRef.version) &&
+      !object.spec.versions.exists(v, v.version == params.spec.skillRef.version)
+  validations:
+  - expression: "variables.terminating || !variables.removesReferencedVersion"
+    messageExpression: "'version ' + params.spec.skillRef.version + ' of Skill ' + object.metadata.name + ' is referenced by SkillBinding ' + params.metadata.name + '; move the binding to another version first'"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: skill-version-in-use
+spec:
+  policyName: skill-version-in-use
+  validationActions: [Deny]
+  paramRef:
+    # Every object of paramKind in the request's namespace; results are ANDed.
+    selector: {}
+    parameterNotFoundAction: Allow

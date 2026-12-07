@@ -273,6 +273,23 @@ kubectl -n platform-skills get skillcatalog local-dev \
 
 Publishing a new version with a distinct `frontmatter.name` and moving the binding to it resolves the collision.
 
+### Check admission policies
+
+`task deploy` also installs the `carton-*` `ValidatingAdmissionPolicy` objects. Requests that would break a reference are rejected by the API server; `--dry-run=server` shows the message without changing anything:
+
+```bash
+# Deleting a referenced Skill, or removing a referenced version
+kubectl -n platform-skills delete skill hello-carton --dry-run=server
+kubectl -n platform-skills patch skill hello-carton --type=json \
+  -p '[{"op":"remove","path":"/spec/versions/0"}]' --dry-run=server
+
+# Binding a version the Skill does not declare
+kubectl -n platform-skills patch skillbinding hello-carton-local-dev --type=merge \
+  -p '{"spec":{"skillRef":{"version":"9.9.9"}}}' --dry-run=server
+```
+
+Each command fails with `ValidatingAdmissionPolicy 'carton-…' … denied request:` and names the object involved (remove the version the binding uses in the second command). Deleting the `local-dev` catalog stays allowed: like a `RoleBinding` whose subject is gone, the bindings then report `CatalogNotFound`.
+
 ## 9. Iterate on the operator or server
 
 After a code change, rebuild, reload and restart:

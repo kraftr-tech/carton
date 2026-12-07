@@ -1,0 +1,51 @@
+# Rejects binding a version that the Skill does not declare, or that its
+# validation Job reported Invalid. A missing Skill is allowed (apply order).
+# On update, only a changed skillRef.version is checked.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: binding-version
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: mcp.kraftr.tech/v1alpha1
+    kind: Skill
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [mcp.kraftr.tech]
+      apiVersions: ["*"]
+      operations: [CREATE, UPDATE]
+      resources: [skillbindings]
+  variables:
+  - name: terminating
+    # Namespace deletion must never be blocked.
+    expression: "has(namespaceObject.status) && has(namespaceObject.status.phase) && namespaceObject.status.phase == 'Terminating'"
+  - name: checked
+    expression: >-
+      params.metadata.name == object.spec.skillRef.name &&
+      (oldObject == null || oldObject.spec.skillRef.version != object.spec.skillRef.version)
+  - name: declared
+    expression: "params.spec.versions.exists(v, v.version == object.spec.skillRef.version)"
+  - name: invalid
+    expression: >-
+      has(params.status) && has(params.status.versions) &&
+      params.status.versions.exists(s, s.version == object.spec.skillRef.version && s.state == 'Invalid')
+  validations:
+  - expression: "variables.terminating || !variables.checked || variables.declared"
+    messageExpression: "'Skill ' + params.metadata.name + ' does not declare version ' + object.spec.skillRef.version"
+    reason: Invalid
+  - expression: "variables.terminating || !variables.checked || !variables.invalid"
+    messageExpression: "'version ' + object.spec.skillRef.version + ' of Skill ' + params.metadata.name + ' failed validation; see Skill status.versions'"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: binding-version
+spec:
+  policyName: binding-version
+  validationActions: [Deny]
+  paramRef:
+    # Every object of paramKind in the request's namespace; results are ANDed.
+    selector: {}
+    parameterNotFoundAction: Allow
