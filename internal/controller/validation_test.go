@@ -172,6 +172,11 @@ func TestBuildValidationJob(t *testing.T) {
 	if job.Labels[ManagedByLabel] != ManagedByValue || job.Spec.Template.Labels[ManagedByLabel] != ManagedByValue {
 		t.Fatal("Job and pod must carry the managed-by label for the cache")
 	}
+	if p := job.Spec.PodFailurePolicy; p == nil || len(p.Rules) != 1 ||
+		p.Rules[0].Action != batchv1.PodFailurePolicyActionIgnore ||
+		p.Rules[0].OnPodConditions[0].Type != corev1.DisruptionTarget {
+		t.Fatalf("podFailurePolicy = %+v", job.Spec.PodFailurePolicy)
+	}
 }
 
 func terminatedPod(msg string, exit int32) corev1.Pod {
@@ -254,6 +259,17 @@ func TestConcludeValidation(t *testing.T) {
 			wantDone: true, wantState: SkillVersionInvalid, wantReason: reasonImagePullFailed,
 		},
 		{
+			name: "deadline exceeded without any pod (quota)", job: failed(batchv1.JobReasonDeadlineExceeded),
+			wantDone: true, wantState: SkillVersionInvalid, wantReason: reasonValidationNotScheduled,
+		},
+		{
+			name: "deadline exceeded with an unschedulable pod", job: failed(batchv1.JobReasonDeadlineExceeded),
+			pods: []corev1.Pod{{Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "0/1 nodes are available",
+			}}}}},
+			wantDone: true, wantState: SkillVersionInvalid, wantReason: reasonValidationNotScheduled,
+		},
+		{
 			name: "validator crashed", job: failed(batchv1.JobReasonBackoffLimitExceeded), pods: []corev1.Pod{terminatedPod("panic", 2)},
 			wantDone: true, wantState: SkillVersionInvalid, wantReason: reasonValidationError,
 		},
@@ -300,6 +316,10 @@ func TestNeedsValidation(t *testing.T) {
 		{name: "recent pull failure", hasPrev: true, referenced: true, prev: pullFailed(time.Minute), wantRetry: 9 * time.Minute},
 		{name: "old pull failure, referenced", hasPrev: true, referenced: true, prev: pullFailed(time.Hour), wantNeeds: true},
 		{name: "old pull failure, unreferenced", hasPrev: true, prev: pullFailed(time.Hour)},
+		{
+			name: "old scheduling failure, referenced", hasPrev: true, referenced: true, wantNeeds: true,
+			prev: v1alpha1.SkillVersionStatus{State: SkillVersionInvalid, Reason: reasonValidationNotScheduled, Validator: "v2", LastValidated: at(time.Hour)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

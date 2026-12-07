@@ -76,7 +76,8 @@ type SkillVersionStatus struct {
 
 	// reason is a machine-readable CamelCase code for an Invalid or Pending state
 	// (for example ValidationQueued, ValidationRunning, MissingPullCredentials,
-	// InvalidSkill, LimitExceeded, ImagePullFailed, ValidationError).
+	// InvalidSkill, LimitExceeded, ImagePullFailed, ValidationNotScheduled,
+	// ValidationError).
 	// +optional
 	Reason string `json:"reason,omitempty"`
 

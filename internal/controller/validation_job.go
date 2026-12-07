@@ -47,8 +47,11 @@ const (
 	reasonValidationRunning = "ValidationRunning"
 	reasonValidationQueued  = "ValidationQueued"
 	reasonImagePullFailed   = "ImagePullFailed"
-	reasonValidationError   = "ValidationError"
-	reasonLimitExceeded     = "LimitExceeded"
+	// reasonValidationNotScheduled: no validation pod could be created or
+	// scheduled before the deadline (ResourceQuota, LimitRange, no node).
+	reasonValidationNotScheduled = "ValidationNotScheduled"
+	reasonValidationError        = "ValidationError"
+	reasonLimitExceeded          = "LimitExceeded"
 	// reasonInvalidSkill ("InvalidSkill") is shared with the catalog condition.
 
 	maxStatusMessageBytes = 1024
@@ -99,6 +102,17 @@ func buildValidationJob(skill *v1alpha1.Skill, sv v1alpha1.SkillVersion, name, s
 			BackoffLimit:            ptr.To(int32(2)),
 			ActiveDeadlineSeconds:   ptr.To(int64(300)),
 			TTLSecondsAfterFinished: ptr.To(int32(600)),
+			// Evictions, preemptions and node loss say nothing about the
+			// skill: retry without consuming the backoff limit.
+			PodFailurePolicy: &batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{{
+					Action: batchv1.PodFailurePolicyActionIgnore,
+					OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
+						Type:   corev1.DisruptionTarget,
+						Status: corev1.ConditionTrue,
+					}},
+				}},
+			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
@@ -182,6 +196,9 @@ func concludeValidation(job *batchv1.Job, pods []corev1.Pod) (v1alpha1.SkillVers
 
 	if failed := jobCondition(job, batchv1.JobFailed); failed != nil {
 		if failed.Reason == batchv1.JobReasonDeadlineExceeded && lastTerminated == nil {
+			if msg, unscheduled := unscheduledMessage(pods); unscheduled {
+				return invalid(reasonValidationNotScheduled, "validation pod was not scheduled before the deadline: "+msg), true
+			}
 			return invalid(reasonImagePullFailed,
 				"validation pod did not start before the deadline: "+pendingMessage(pods, "the skill image could not be pulled")), true
 		}
@@ -267,7 +284,41 @@ func pendingMessage(pods []corev1.Pod, fallback string) string {
 		}
 		return w.Reason
 	}
+	if msg, unscheduled := unscheduledMessage(pods); unscheduled && len(pods) > 0 {
+		return msg
+	}
 	return fallback
+}
+
+// unscheduledMessage reports whether no validation pod reached a node: none
+// was created (for example rejected by a ResourceQuota or LimitRange, see the
+// Job's FailedCreate events) or none was scheduled.
+func unscheduledMessage(pods []corev1.Pod) (string, bool) {
+	if len(pods) == 0 {
+		return "no validation pod was created (check the Job's FailedCreate events, ResourceQuota and LimitRange)", true
+	}
+	var msg string
+	for i := range pods {
+		p := &pods[i]
+		if p.Spec.NodeName != "" || len(p.Status.ContainerStatuses) > 0 {
+			return "", false
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type != corev1.PodScheduled {
+				continue
+			}
+			if c.Status == corev1.ConditionTrue {
+				return "", false
+			}
+			if msg == "" {
+				msg = truncateMessage(strings.TrimSpace(c.Reason + ": " + c.Message))
+			}
+		}
+	}
+	if msg == "" {
+		msg = "validation pod is not bound to a node"
+	}
+	return msg, true
 }
 
 func jobCondition(job *batchv1.Job, t batchv1.JobConditionType) *batchv1.JobCondition {

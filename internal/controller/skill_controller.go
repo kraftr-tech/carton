@@ -232,7 +232,7 @@ func (r *SkillReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 			concluded = append(concluded, outcome)
 			// The Job is deleted below once the result is persisted.
 			delete(wantedJobs, jobName)
-			if outcome.Reason == reasonImagePullFailed {
+			if retriedValidationFailure(outcome.Reason) {
 				setRequeue(imagePullRetryInterval)
 			}
 			continue
@@ -293,7 +293,7 @@ func (r *SkillReconciler) needsValidation(
 		return false, 0
 	case prev.Validator != r.ServerImage:
 		return true, 0
-	case prev.State == SkillVersionInvalid && prev.Reason == reasonImagePullFailed:
+	case prev.State == SkillVersionInvalid && retriedValidationFailure(prev.Reason):
 		if prev.LastValidated == nil {
 			return true, 0
 		}
@@ -305,6 +305,13 @@ func (r *SkillReconciler) needsValidation(
 	default:
 		return false, 0
 	}
+}
+
+// retriedValidationFailure reports whether an Invalid reason says nothing about
+// the skill itself (the pod never ran), so the version is validated again
+// every imagePullRetryInterval while it is referenced.
+func retriedValidationFailure(reason string) bool {
+	return reason == reasonImagePullFailed || reason == reasonValidationNotScheduled
 }
 
 func (r *SkillReconciler) recordOutcome(skill *v1alpha1.Skill, vs v1alpha1.SkillVersionStatus) {
