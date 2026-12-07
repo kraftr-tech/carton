@@ -83,6 +83,7 @@ const (
 	reasonPullSecretMismatch       = "PullSecretMismatch"
 	reasonValidationPending        = "ValidationPending"
 	reasonFrontmatterNameTaken     = "FrontmatterNameTaken"
+	reasonPreviousVersionRetained  = "PreviousVersionRetained"
 
 	// Aggregate SkillBinding Ready condition reasons.
 	reasonAllBound       = "AllBound"
@@ -160,6 +161,9 @@ func (r *SkillBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	for _, ref := range sortedRefs {
 		cs, err := r.evaluateTarget(ctx, &binding, ref.Name, skillFound, versionFound, credErr, validation)
 		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.noteRetained(ctx, &binding, &cs); err != nil {
 			return ctrl.Result{}, err
 		}
 		switch cs.State {
@@ -313,6 +317,16 @@ func (r *SkillBindingReconciler) evaluateTarget(
 				Message: fmt.Sprintf("Mounted %s@%s in Deployment %s at %s", skillName, version, catalogName, entry.MountPath),
 			}, nil
 		}
+		if entry.SourceBinding == binding.Name && entry.Retained && entry.RetainedReason != "" {
+			// The catalog keeps serving the previous version; noteRetained
+			// names it in the message.
+			return v1alpha1.CatalogBindingStatus{
+				Name:    catalogName,
+				State:   entry.RetainedReason,
+				Reason:  reasonPreviousVersionRetained,
+				Message: fmt.Sprintf("%s@%s cannot be mounted in catalog %s (%s)", skillName, version, catalogName, entry.RetainedReason),
+			}, nil
+		}
 		if entry.SourceBinding != binding.Name {
 			return v1alpha1.CatalogBindingStatus{
 				Name:    catalogName,
@@ -350,6 +364,25 @@ func (r *SkillBindingReconciler) evaluateTarget(
 		Reason:  reasonAwaitingCatalogReconcile,
 		Message: fmt.Sprintf("Waiting for SkillCatalog %s to mount %s@%s", catalogName, skillName, version),
 	}, nil
+}
+
+// noteRetained appends to a target that is not Bound the version the catalog
+// still serves on behalf of this binding, if any.
+func (r *SkillBindingReconciler) noteRetained(ctx context.Context, binding *v1alpha1.SkillBinding, cs *v1alpha1.CatalogBindingStatus) error {
+	if cs.State == StateBound || cs.State == StateCatalogNotFound {
+		return nil
+	}
+	var catalog v1alpha1.SkillCatalog
+	if err := r.Get(ctx, types.NamespacedName{Namespace: binding.Namespace, Name: cs.Name}, &catalog); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	for _, entry := range catalog.Status.BoundSkills {
+		if entry.Retained && entry.Name == binding.Spec.SkillRef.Name && entry.SourceBinding == binding.Name {
+			cs.Message += fmt.Sprintf("; catalog %s keeps serving %s@%s until then", cs.Name, entry.Name, entry.Version)
+			return nil
+		}
+	}
+	return nil
 }
 
 // frontmatterOwner returns the bound entry of another Skill serving

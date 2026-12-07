@@ -74,6 +74,18 @@ type BoundSkillStatus struct {
 	// within the catalog.
 	// +optional
 	SkillName string `json:"skillName,omitempty"`
+
+	// retained is true when this is the previously served version, kept
+	// because the source binding's requested version cannot be mounted yet
+	// (see retainedReason). Only an explicit unbinding stops serving it.
+	// +optional
+	Retained bool `json:"retained,omitempty"`
+
+	// retainedReason is the source binding's target state explaining why its
+	// requested version is not mounted (for example AwaitingValidation,
+	// MissingPullCredentials or NameCollision).
+	// +optional
+	RetainedReason string `json:"retainedReason,omitempty"`
 }
 
 // SkillCatalogStatus defines the observed state of SkillCatalog.

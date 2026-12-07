@@ -339,3 +339,85 @@ func TestSkillValidationConcurrencyLimit(t *testing.T) {
 		return nil
 	})
 }
+
+// TestUpgradeKeepsServingWhileValidating covers V2: moving a binding to a
+// version whose validation has not finished keeps the mounted version.
+func TestUpgradeKeepsServingWhileValidating(t *testing.T) {
+	ctx := context.Background()
+	ns := newTestNamespace(t)
+
+	imgSlow := "ghcr.io/acme/skills/slow@sha256:8888888888888888888888888888888888888888888888888888888888888888"
+	fakeHanging.Store(imgSlow, true)
+	defer fakeHanging.Delete(imgSlow)
+
+	mustCreate(t, &v1alpha1.Skill{
+		ObjectMeta: metav1.ObjectMeta{Name: "slow", Namespace: ns},
+		Spec: v1alpha1.SkillSpec{Versions: []v1alpha1.SkillVersion{
+			{Version: "1.0.0", Image: imgHello},
+			{Version: "2.0.0", Image: imgSlow},
+		}},
+	})
+	mustCreate(t, &v1alpha1.SkillCatalog{ObjectMeta: metav1.ObjectMeta{Name: "ucat", Namespace: ns}})
+	mustCreate(t, &v1alpha1.SkillBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "pin", Namespace: ns},
+		Spec: v1alpha1.SkillBindingSpec{
+			SkillRef:    v1alpha1.SkillReference{Name: "slow", Version: "1.0.0"},
+			CatalogRefs: []v1alpha1.CatalogReference{{Name: "ucat"}},
+		},
+	})
+	eventually(t, "1.0.0 Bound", func() error {
+		cs, err := getBindingTarget(ctx, ns, "pin")
+		if err != nil {
+			return err
+		}
+		if cs.State != StateBound {
+			return fmt.Errorf("target = %+v", cs)
+		}
+		return nil
+	})
+
+	var b v1alpha1.SkillBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "pin"}, &b); err != nil {
+		t.Fatal(err)
+	}
+	b.Spec.SkillRef.Version = "2.0.0"
+	if err := k8sClient.Update(ctx, &b); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "1.0.0 retained while 2.0.0 validates", func() error {
+		cs, err := getBindingTarget(ctx, ns, "pin")
+		if err != nil {
+			return err
+		}
+		if cs.State != StateAwaitingValidation || !strings.Contains(cs.Message, "catalog ucat keeps serving slow@1.0.0") {
+			return fmt.Errorf("target = %+v", cs)
+		}
+		var cat v1alpha1.SkillCatalog
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "ucat"}, &cat); err != nil {
+			return err
+		}
+		if len(cat.Status.BoundSkills) != 1 || cat.Status.BoundSkills[0].Version != "1.0.0" ||
+			!cat.Status.BoundSkills[0].Retained || cat.Status.BoundSkills[0].RetainedReason != StateAwaitingValidation {
+			return fmt.Errorf("boundSkills = %+v", cat.Status.BoundSkills)
+		}
+		// Waiting for validation is progress, not degradation.
+		if deg := apimeta.FindStatusCondition(cat.Status.Conditions, ConditionDegraded); deg == nil || deg.Status != metav1.ConditionFalse {
+			return fmt.Errorf("degraded = %+v", deg)
+		}
+		return nil
+	})
+
+	// Validation completes: 2.0.0 replaces 1.0.0.
+	fakeHanging.Delete(imgSlow)
+	eventually(t, "2.0.0 Bound", func() error {
+		cs, err := getBindingTarget(ctx, ns, "pin")
+		if err != nil {
+			return err
+		}
+		if cs.State != StateBound || !strings.Contains(cs.Message, "slow@2.0.0") {
+			return fmt.Errorf("target = %+v", cs)
+		}
+		return nil
+	})
+}

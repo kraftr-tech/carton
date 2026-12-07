@@ -1022,7 +1022,9 @@ func TestBindingErrorStatesPartialBindingAndVersionRemoval(t *testing.T) {
 		return nil
 	})
 
-	// Remove version 1.0.0 from Skill -> binding becomes VersionNotFound and cat-a unmounts volume & marks UnresolvedBindings.
+	// Remove version 1.0.0 from Skill (admission rejects this in a cluster;
+	// here it stands for a race) -> binding becomes VersionNotFound, cat-a
+	// keeps serving the mounted version and marks UnresolvedBindings.
 	var latestSkill v1alpha1.Skill
 	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "sql-review"}, &latestSkill); err != nil {
 		t.Fatal(err)
@@ -1032,13 +1034,14 @@ func TestBindingErrorStatesPartialBindingAndVersionRemoval(t *testing.T) {
 		t.Fatalf("prune 1.0.0 from Skill: %v", err)
 	}
 
-	eventually(t, "VersionNotFound and volume removed", func() error {
+	eventually(t, "VersionNotFound with the mounted version retained", func() error {
 		var b v1alpha1.SkillBinding
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-partial"}, &b); err != nil {
 			return err
 		}
 		if len(b.Status.CatalogStatuses) != 2 ||
 			b.Status.CatalogStatuses[0].State != StateVersionNotFound ||
+			!strings.Contains(b.Status.CatalogStatuses[0].Message, "catalog cat-a keeps serving sql-review@1.0.0") ||
 			b.Status.CatalogStatuses[1].State != StateVersionNotFound {
 			return fmt.Errorf("b-partial status = %+v", b.Status)
 		}
@@ -1046,16 +1049,58 @@ func TestBindingErrorStatesPartialBindingAndVersionRemoval(t *testing.T) {
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat-a"}, &d); err != nil {
 			return err
 		}
-		if len(d.Spec.Template.Spec.Volumes) != 0 {
-			return fmt.Errorf("cat-a Deployment still mounts removed version: %+v", d.Spec.Template.Spec.Volumes)
+		if vols := d.Spec.Template.Spec.Volumes; len(vols) != 1 || vols[0].Image.Reference != imgV1 {
+			return fmt.Errorf("cat-a Deployment volumes = %+v", vols)
 		}
 		var cat v1alpha1.SkillCatalog
 		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat-a"}, &cat); err != nil {
 			return err
 		}
+		if len(cat.Status.BoundSkills) != 1 || !cat.Status.BoundSkills[0].Retained ||
+			cat.Status.BoundSkills[0].RetainedReason != StateVersionNotFound {
+			return fmt.Errorf("cat-a boundSkills = %+v", cat.Status.BoundSkills)
+		}
 		deg := apimeta.FindStatusCondition(cat.Status.Conditions, ConditionDegraded)
-		if deg == nil || deg.Status != metav1.ConditionTrue || deg.Reason != reasonUnresolvedBindings {
+		if deg == nil || deg.Status != metav1.ConditionTrue || deg.Reason != reasonUnresolvedBindings ||
+			!strings.Contains(deg.Message, "still serving previous versions: sql-review@1.0.0 from b-partial (VersionNotFound)") {
 			return fmt.Errorf("cat-a degraded = %+v", deg)
+		}
+		return nil
+	})
+
+	// Moving the binding to an existing version resolves it.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var b v1alpha1.SkillBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "b-partial"}, &b); err != nil {
+			return err
+		}
+		b.Spec.SkillRef.Version = "1.1.0"
+		return k8sClient.Update(ctx, &b)
+	}); err != nil {
+		t.Fatalf("move b-partial to 1.1.0: %v", err)
+	}
+	eventually(t, "1.1.0 mounted", func() error {
+		var d appsv1.Deployment
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat-a"}, &d); err != nil {
+			return err
+		}
+		if vols := d.Spec.Template.Spec.Volumes; len(vols) != 1 || vols[0].Image.Reference != imgV2 {
+			return fmt.Errorf("cat-a Deployment volumes = %+v", vols)
+		}
+		return nil
+	})
+
+	// Deleting the binding is explicit: the skill is unmounted.
+	if err := k8sClient.Delete(ctx, &v1alpha1.SkillBinding{ObjectMeta: metav1.ObjectMeta{Name: "b-partial", Namespace: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "volume removed after unbinding", func() error {
+		var d appsv1.Deployment
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "cat-a"}, &d); err != nil {
+			return err
+		}
+		if len(d.Spec.Template.Spec.Volumes) != 0 {
+			return fmt.Errorf("cat-a Deployment volumes = %+v", d.Spec.Template.Spec.Volumes)
 		}
 		return nil
 	})

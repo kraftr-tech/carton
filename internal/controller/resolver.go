@@ -22,6 +22,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,15 +41,22 @@ const (
 // ResolvedSkill describes a single accepted (Skill, version) pair to be mounted
 // into a SkillCatalog Deployment.
 type ResolvedSkill struct {
-	SkillName      string
-	Version        string
-	SourceBinding  string
-	ImageReference string
-	MountPath      string
+	SkillName      string `json:"skill"`
+	Version        string `json:"version"`
+	SourceBinding  string `json:"sourceBinding"`
+	ImageReference string `json:"image"`
+	MountPath      string `json:"mountPath"`
 	// FrontmatterName is the validated SKILL.md frontmatter.name.
-	FrontmatterName string
+	FrontmatterName string `json:"skillName"`
 	// PullSecrets are the Skill.spec.imagePullSecrets names to add to the pod.
-	PullSecrets []string
+	PullSecrets []string `json:"pullSecrets,omitempty"`
+	// Retained is true when this entry is the previously served version, kept
+	// because the source binding's requested version cannot be mounted for a
+	// reason other than an explicit unbinding (see RetainedReason).
+	Retained bool `json:"-"`
+	// RetainedReason is the SkillBinding target state explaining why the
+	// requested version is not mounted (for example AwaitingValidation).
+	RetainedReason string `json:"-"`
 }
 
 // ValidationDetail records a SkillBinding skipped because its (Skill, version)
@@ -127,16 +135,37 @@ func VolumeNameForSkill(crName string) string {
 	return "skill-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// ResolveForCatalog deterministically resolves all SkillBindings targeting
-// catalog against skillsByName using only spec fields and the opted-in pull
-// Secrets in secretsByName. Matching bindings are
-// processed in (creationTimestamp, metadata.name) order and Accepted skills are
-// returned sorted lexicographically by SkillName.
+// ResolveForCatalog resolves catalog without a previously served set: see
+// ResolveForCatalogServing.
 func ResolveForCatalog(
 	catalog *v1alpha1.SkillCatalog,
 	bindings []v1alpha1.SkillBinding,
 	skillsByName map[string]*v1alpha1.Skill,
 	secretsByName map[string]*corev1.Secret,
+) ResolutionResult {
+	return ResolveForCatalogServing(catalog, bindings, skillsByName, secretsByName, nil)
+}
+
+// ResolveForCatalogServing deterministically resolves all SkillBindings
+// targeting catalog against skillsByName using only spec fields and the
+// opted-in pull Secrets in secretsByName. Matching bindings are processed in
+// (creationTimestamp, metadata.name) order and Accepted skills are returned
+// sorted lexicographically by SkillName.
+//
+// served is the set currently projected onto the catalog Deployment. A served
+// skill whose source binding still targets the catalog is an incumbent: it
+// claims its frontmatter.name and a maxSkills slot before any new claim, and
+// if the binding's requested version cannot be mounted (pending validation,
+// pruned version or deleted Skill after a race, broken credentials, name
+// collision, capacity), the served version stays Accepted with Retained set.
+// A served version that has since been recorded Invalid is not retained.
+// Only an explicit change (unbinding, catalogRef removal) stops serving it.
+func ResolveForCatalogServing(
+	catalog *v1alpha1.SkillCatalog,
+	bindings []v1alpha1.SkillBinding,
+	skillsByName map[string]*v1alpha1.Skill,
+	secretsByName map[string]*corev1.Secret,
+	served []ResolvedSkill,
 ) ResolutionResult {
 	var res ResolutionResult
 	if catalog == nil {
@@ -157,12 +186,32 @@ func ResolveForCatalog(
 
 	slices.SortFunc(matching, compareBindings)
 
+	incumbents := incumbentsFor(served, matching, skillsByName)
+	// reservedFrontmatter maps an incumbent's frontmatter.name to its Skill
+	// until a version of that Skill is accepted.
+	reservedFrontmatter := make(map[string]string, len(incumbents))
+	for _, name := range slices.Sorted(maps.Keys(incumbents)) {
+		fm := incumbents[name].FrontmatterName
+		if _, taken := reservedFrontmatter[fm]; !taken && fm != "" {
+			reservedFrontmatter[fm] = name
+		}
+	}
+	// exclusion records, per incumbent Skill, why its source binding's
+	// requested version was not accepted.
+	exclusion := make(map[string]string, len(incumbents))
+	exclude := func(b *v1alpha1.SkillBinding, state string) {
+		if inc, ok := incumbents[b.Spec.SkillRef.Name]; ok && inc.SourceBinding == b.Name {
+			exclusion[b.Spec.SkillRef.Name] = state
+		}
+	}
+
 	acceptedBySkill := make(map[string]ResolvedSkill)
 	acceptedByFrontmatter := make(map[string]ResolvedSkill)
 	seenMissingSkills := make(map[string]struct{})
 	seenMissingVersions := make(map[string]struct{})
 
-	for _, b := range matching {
+	for i := range matching {
+		b := &matching[i]
 		skillName := b.Spec.SkillRef.Name
 		version := b.Spec.SkillRef.Version
 
@@ -172,6 +221,7 @@ func ResolveForCatalog(
 				seenMissingSkills[skillName] = struct{}{}
 				res.MissingSkills = append(res.MissingSkills, skillName)
 			}
+			exclude(b, StateSkillNotFound)
 			continue
 		}
 
@@ -182,6 +232,7 @@ func ResolveForCatalog(
 				seenMissingVersions[key] = struct{}{}
 				res.MissingVersions = append(res.MissingVersions, key)
 			}
+			exclude(b, StateVersionNotFound)
 			continue
 		}
 
@@ -192,6 +243,7 @@ func ResolveForCatalog(
 				Version:     version,
 				Message:     err.Error(),
 			})
+			exclude(b, StateMissingPullCredentials)
 			continue
 		}
 
@@ -203,12 +255,14 @@ func ResolveForCatalog(
 				d.Reason, d.Message = vs.Reason, vs.Message
 			}
 			res.AwaitingValidation = append(res.AwaitingValidation, d)
+			exclude(b, StateAwaitingValidation)
 			continue
 		case vs.State == SkillVersionInvalid:
 			res.Invalid = append(res.Invalid, ValidationDetail{
 				BindingName: b.Name, SkillName: skillName, Version: version,
 				Reason: vs.Reason, Message: vs.Message,
 			})
+			exclude(b, StateInvalidSkill)
 			continue
 		}
 
@@ -227,7 +281,11 @@ func ResolveForCatalog(
 			continue
 		}
 
-		if winner, taken := acceptedByFrontmatter[vs.SkillName]; taken {
+		winner, taken := acceptedByFrontmatter[vs.SkillName]
+		if owner, reserved := reservedFrontmatter[vs.SkillName]; !taken && reserved && owner != skillName {
+			winner, taken = incumbents[owner], true
+		}
+		if taken {
 			res.NameCollisions = append(res.NameCollisions, NameCollisionDetail{
 				BindingName:     b.Name,
 				SkillName:       skillName,
@@ -236,14 +294,22 @@ func ResolveForCatalog(
 				WinningSkill:    winner.SkillName,
 				WinningBinding:  winner.SourceBinding,
 			})
+			exclude(b, StateNameCollision)
 			continue
 		}
 
-		if len(acceptedBySkill) >= maxSkills {
+		claimed := len(acceptedBySkill)
+		for name := range incumbents {
+			if _, accepted := acceptedBySkill[name]; !accepted && name != skillName {
+				claimed++
+			}
+		}
+		if claimed >= maxSkills {
 			res.Overflowed = append(res.Overflowed, OverflowDetail{
 				BindingName: b.Name,
 				SkillName:   skillName,
 			})
+			exclude(b, StateMaxSkillsExceeded)
 			continue
 		}
 
@@ -258,6 +324,19 @@ func ResolveForCatalog(
 		}
 		acceptedBySkill[skillName] = resolved
 		acceptedByFrontmatter[vs.SkillName] = resolved
+		if inc, ok := incumbents[skillName]; ok && reservedFrontmatter[inc.FrontmatterName] == skillName {
+			delete(reservedFrontmatter, inc.FrontmatterName)
+		}
+	}
+
+	// Incumbents whose Skill got no accepted version keep being served.
+	for name, inc := range incumbents {
+		if _, accepted := acceptedBySkill[name]; accepted {
+			continue
+		}
+		inc.Retained = true
+		inc.RetainedReason = exclusion[name]
+		acceptedBySkill[name] = inc
 	}
 
 	if len(acceptedBySkill) > 0 {
@@ -282,6 +361,39 @@ const (
 	SkillVersionValidated = "Validated"
 	SkillVersionInvalid   = "Invalid"
 )
+
+// incumbentsFor returns the served skills still claimed by their source
+// binding (which targets the catalog and references the same Skill), keyed
+// by Skill name. A served version now recorded Invalid for the same image is
+// dropped: the validator would quarantine it at startup.
+func incumbentsFor(
+	served []ResolvedSkill,
+	matching []v1alpha1.SkillBinding,
+	skillsByName map[string]*v1alpha1.Skill,
+) map[string]ResolvedSkill {
+	if len(served) == 0 {
+		return nil
+	}
+	sources := make(map[string]string, len(matching))
+	for i := range matching {
+		sources[matching[i].Name] = matching[i].Spec.SkillRef.Name
+	}
+	out := make(map[string]ResolvedSkill, len(served))
+	for _, s := range served {
+		if s.SkillName == "" || s.ImageReference == "" || sources[s.SourceBinding] != s.SkillName {
+			continue
+		}
+		if skill := skillsByName[s.SkillName]; skill != nil {
+			if vs := ValidationFor(skill, s.Version, s.ImageReference); vs != nil && vs.State == SkillVersionInvalid {
+				continue
+			}
+		}
+		s.MountPath = skillsMountPrefix + s.SkillName
+		s.Retained, s.RetainedReason = false, ""
+		out[s.SkillName] = s
+	}
+	return out
+}
 
 // ValidationFor returns the validation result recorded for version when it
 // applies to imageRef, or nil when there is none. A Validated result without a

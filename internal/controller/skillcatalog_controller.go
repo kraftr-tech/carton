@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -82,13 +83,19 @@ const (
 	// legacySkillsChecksumAnnotation was set on pod templates by the removed
 	// validate-skills init container; it is stripped on reconcile.
 	legacySkillsChecksumAnnotation = "mcp.kraftr.tech/skills-checksum"
-	reasonRolloutStalled           = "RolloutStalled"
-	reasonRolloutInProgress        = "RolloutInProgress"
-	reasonRolloutComplete          = "Complete"
-	reasonVersionConflict          = "VersionConflict"
-	reasonMaxSkillsExceeded        = "MaxSkillsExceeded"
-	reasonUnresolvedBindings       = "UnresolvedBindings"
-	reasonMissingPullCreds         = "MissingPullCredentials"
+	// servedSkillsAnnotation records, on the owned Deployment, the skills
+	// projected onto its pod template (JSON list of ResolvedSkill). It is the
+	// source of truth for what the catalog serves, used to retain a served
+	// version when its binding's requested version cannot be mounted.
+	servedSkillsAnnotation   = "mcp.kraftr.tech/served-skills"
+	reasonRetainedSkills     = "RetainedSkills"
+	reasonRolloutStalled     = "RolloutStalled"
+	reasonRolloutInProgress  = "RolloutInProgress"
+	reasonRolloutComplete    = "Complete"
+	reasonVersionConflict    = "VersionConflict"
+	reasonMaxSkillsExceeded  = "MaxSkillsExceeded"
+	reasonUnresolvedBindings = "UnresolvedBindings"
+	reasonMissingPullCreds   = "MissingPullCredentials"
 )
 
 // SkillCatalogReconciler reconciles a SkillCatalog object into a dedicated
@@ -141,7 +148,11 @@ func (r *SkillCatalogReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	res := ResolveForCatalog(&catalog, bindingList.Items, skillsByName, secretsByName)
+	served, err := r.servedSkills(ctx, &catalog)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	res := ResolveForCatalogServing(&catalog, bindingList.Items, skillsByName, secretsByName, served)
 
 	deploy, err := r.reconcileDeployment(ctx, &catalog, res.Accepted)
 	if err != nil {
@@ -157,6 +168,32 @@ func (r *SkillCatalogReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// servedSkills reads the skills projected onto the catalog's Deployment. A
+// missing Deployment or annotation (first reconcile, or an operator version
+// that did not write it) yields none; an unreadable one is logged and ignored.
+func (r *SkillCatalogReconciler) servedSkills(ctx context.Context, catalog *v1alpha1.SkillCatalog) ([]ResolvedSkill, error) {
+	var deploy appsv1.Deployment
+	if err := r.Get(ctx, types.NamespacedName{Namespace: catalog.Namespace, Name: catalog.Name}, &deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !metav1.IsControlledBy(&deploy, catalog) {
+		return nil, nil
+	}
+	raw := deploy.Annotations[servedSkillsAnnotation]
+	if raw == "" {
+		return nil, nil
+	}
+	var served []ResolvedSkill
+	if err := json.Unmarshal([]byte(raw), &served); err != nil {
+		log.FromContext(ctx).Error(err, "ignoring unreadable served-skills annotation", "deployment", deploy.Name)
+		return nil, nil
+	}
+	return served, nil
 }
 
 func (r *SkillCatalogReconciler) reconcileDeployment(
@@ -178,6 +215,15 @@ func (r *SkillCatalogReconciler) reconcileDeployment(
 		deploy.Labels[appNameLabel] = appNameValue
 		deploy.Labels[appInstanceLabel] = catalog.Name
 		deploy.Labels[ManagedByLabel] = ManagedByValue
+
+		servedJSON, err := json.Marshal(accepted)
+		if err != nil {
+			return err
+		}
+		if deploy.Annotations == nil {
+			deploy.Annotations = make(map[string]string, 1)
+		}
+		deploy.Annotations[servedSkillsAnnotation] = string(servedJSON)
 
 		replicas := int32(1)
 		if catalog.Spec.Replicas != nil {
@@ -383,6 +429,8 @@ func (r *SkillCatalogReconciler) reconcileStatus(
 				ImageReference: s.ImageReference,
 				MountPath:      s.MountPath,
 				SkillName:      s.FrontmatterName,
+				Retained:       s.Retained,
+				RetainedReason: s.RetainedReason,
 			})
 			newStatus.BoundSkillCount++
 		}
@@ -517,6 +565,19 @@ func buildDegradedCondition(
 			issues = append(issues, fmt.Sprintf("%s@%s from %s: %s", c.SkillName, c.Version, c.BindingName, c.Message))
 		}
 		parts = append(parts, "missing pull credentials: "+strings.Join(issues, ", "))
+	}
+
+	// Retention while the new version validates is reported by Progressing
+	// (AwaitingValidation), not as degradation.
+	var retained []string
+	for _, s := range res.Accepted {
+		if s.Retained && s.RetainedReason != StateAwaitingValidation {
+			retained = append(retained, fmt.Sprintf("%s@%s from %s (%s)", s.SkillName, s.Version, s.SourceBinding, s.RetainedReason))
+		}
+	}
+	if len(retained) > 0 {
+		reasons = append(reasons, reasonRetainedSkills)
+		parts = append(parts, "still serving previous versions: "+strings.Join(retained, ", "))
 	}
 
 	if len(reasons) == 0 {

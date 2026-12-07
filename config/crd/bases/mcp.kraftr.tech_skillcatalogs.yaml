@@ -189,6 +189,18 @@ spec:
                     name:
                       description: name is the metadata.name of the bound Skill CR.
                       type: string
+                    retained:
+                      description: |-
+                        retained is true when this is the previously served version, kept
+                        because the source binding's requested version cannot be mounted yet
+                        (see retainedReason). Only an explicit unbinding stops serving it.
+                      type: boolean
+                    retainedReason:
+                      description: |-
+                        retainedReason is the source binding's target state explaining why its
+                        requested version is not mounted (for example AwaitingValidation,
+                        MissingPullCredentials or NameCollision).
+                      type: string
                     skillName:
                       description: |-
                         skillName is the SKILL.md frontmatter.name of the bound version, unique
