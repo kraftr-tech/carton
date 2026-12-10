@@ -60,6 +60,7 @@ type config struct {
 	adminAddr               string
 	maxInFlight             int
 	maxConcurrentLargeReads int
+	compatTools             bool
 	logLevel                slog.Level
 }
 
@@ -80,6 +81,8 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&cfg.adminAddr, "admin-addr", ":9090", "admin listen address (/healthz, /readyz, /metrics)")
 	fs.IntVar(&cfg.maxInFlight, "max-in-flight", httpserver.DefaultMaxInFlight, "maximum concurrent MCP HTTP requests")
 	fs.IntVar(&cfg.maxConcurrentLargeReads, "max-concurrent-large-reads", 2, "maximum concurrent reads of files > 256 KiB")
+	fs.BoolVar(&cfg.compatTools, "compat-tools", true,
+		"expose list_skills, get_skill and read_skill_file tools for MCP clients without SEP-2640 support")
 	fs.StringVar(&level, "log-level", "info", "log level: debug, info, warn or error")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
@@ -161,6 +164,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	mcpSrv, err := mcpserver.New(catalog, mcpserver.Options{
 		Version:                 version,
 		MaxConcurrentLargeReads: cfg.maxConcurrentLargeReads,
+		DisableCompatTools:      !cfg.compatTools,
 		Metrics:                 metrics,
 		Logger:                  logger,
 	})

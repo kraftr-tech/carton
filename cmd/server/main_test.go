@@ -65,7 +65,7 @@ func TestParseFlagsErrors(t *testing.T) {
 	}
 	cfg, err := parseFlags([]string{"--log-level=DEBUG"}, io.Discard)
 	if err != nil || cfg.logLevel.String() != "DEBUG" || cfg.skillsDir != "/skills" ||
-		cfg.mcpAddr != ":8080" || cfg.adminAddr != ":9090" || cfg.maxInFlight != 16 || cfg.maxConcurrentLargeReads != 2 {
+		cfg.mcpAddr != ":8080" || cfg.adminAddr != ":9090" || cfg.maxInFlight != 16 || cfg.maxConcurrentLargeReads != 2 || !cfg.compatTools {
 		t.Fatalf("defaults: %+v, %v", cfg, err)
 	}
 }
@@ -138,19 +138,18 @@ func TestRunHealthy(t *testing.T) {
 	if code := status(t, "http://"+s.admin+"/readyz"); code != http.StatusOK {
 		t.Fatalf("readyz = %d", code)
 	}
-	body := `{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}`
-	req, _ := http.NewRequest(http.MethodPost, "http://"+s.mcp+"/mcp", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	if code, b := postMCP(t, s.mcp, `{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{}}`); code != http.StatusOK ||
+		!strings.Contains(b, "skill://hello/SKILL.md") {
+		t.Fatalf("skills/list: %d %s", code, b)
 	}
-	b, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "skill://hello/SKILL.md") {
-		t.Fatalf("skills/list: %d %s", resp.StatusCode, b)
+	// Compatibility tools work over stateless HTTP without a session.
+	if code, b := postMCP(t, s.mcp, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`); code != http.StatusOK ||
+		!strings.Contains(b, `"name":"get_skill"`) {
+		t.Fatalf("tools/list: %d %s", code, b)
+	}
+	if code, b := postMCP(t, s.mcp, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_skill","arguments":{"name":"hello"}}}`); code != http.StatusOK ||
+		!strings.Contains(b, `body`) || strings.Contains(b, `"isError":true`) {
+		t.Fatalf("tools/call: %d %s", code, b)
 	}
 	if code := s.stop(t); code != exitOK {
 		t.Fatalf("exit = %d", code)
@@ -160,6 +159,34 @@ func TestRunHealthy(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("logs missing %s:\n%s", want, logs)
 		}
+	}
+}
+
+func postMCP(t *testing.T, addr, body string) (int, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, string(b)
+}
+
+func TestRunCompatToolsDisabled(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "hello", "hello")
+	s := start(t, dir, "--compat-tools=false")
+	if code, b := postMCP(t, s.mcp, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`); code != http.StatusOK ||
+		strings.Contains(b, "get_skill") {
+		t.Fatalf("tools/list: %d %s", code, b)
+	}
+	if code := s.stop(t); code != exitOK {
+		t.Fatalf("exit = %d", code)
 	}
 }
 

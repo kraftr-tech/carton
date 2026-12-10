@@ -196,6 +196,19 @@ curl -s "${MCP_HEADERS[@]}" http://127.0.0.1:8080/mcp \
 
 `skills/list` should return `hello-carton` with the SHA-256 digest of its `SKILL.md`.
 
+Clients without SEP-2640 support use the compatibility tools instead:
+
+```bash
+curl -s "${MCP_HEADERS[@]}" http://127.0.0.1:8080/mcp \
+  -d '{"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}}'
+
+curl -s "${MCP_HEADERS[@]}" http://127.0.0.1:8080/mcp \
+  -d '{"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+       "params": {"name": "get_skill", "arguments": {"name": "hello-carton"}}}'
+```
+
+`tools/list` should return `list_skills`, `get_skill` and `read_skill_file`, and `get_skill` the `SKILL.md` of `hello-carton` followed by its file list.
+
 To test from Claude Code instead:
 
 ```bash

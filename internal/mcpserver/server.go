@@ -64,6 +64,8 @@ var knownMethods = map[string]bool{
 	"resources/read":            true,
 	"resources/list":            true,
 	"resources/templates/list":  true,
+	"tools/list":                true,
+	"tools/call":                true,
 	"ping":                      true,
 }
 
@@ -81,6 +83,9 @@ type Options struct {
 	Metrics *Metrics
 	// Logger receives structured request logs (default slog.Default()).
 	Logger *slog.Logger
+	// DisableCompatTools removes the list_skills, get_skill and
+	// read_skill_file tools and the server instructions (default: enabled).
+	DisableCompatTools bool
 }
 
 func (o *Options) setDefaults() {
@@ -124,8 +129,12 @@ func New(catalog *skills.Catalog, opts Options) (*mcp.Server, error) {
 
 	caps := &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{}}
 	caps.AddExtension(ExtensionName, map[string]any{})
-	s := mcp.NewServer(&mcp.Implementation{Name: "carton-server", Version: opts.Version},
-		&mcp.ServerOptions{Capabilities: caps, Logger: opts.Logger})
+	srvOpts := &mcp.ServerOptions{Capabilities: caps, Logger: opts.Logger}
+	if !opts.DisableCompatTools {
+		caps.Tools = &mcp.ToolCapabilities{}
+		srvOpts.Instructions = ServerInstructions
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: "carton-server", Version: opts.Version}, srvOpts)
 	s.AddReceivingMiddleware(h.telemetry)
 
 	if err := mcp.AddReceivingCustomMethod(s, MethodSkillsList, h.skillsList); err != nil {
@@ -139,6 +148,18 @@ func New(catalog *skills.Catalog, opts Options) (*mcp.Server, error) {
 		URITemplate: ResourceTemplateURI,
 		Description: "Files of SEP-2640 skills served by this catalog.",
 	}, h.readResource)
+	// List each skill's entrypoint so resource-aware clients without SEP-2640
+	// can discover skills; supporting files stay reachable via the template.
+	for _, sk := range catalog.List() {
+		r := &mcp.Resource{URI: sk.URI, Name: sk.Name, Description: sk.Description, MIMEType: "text/markdown"}
+		if entry, ok := catalog.ResourceByURI(sk.URI); ok {
+			r.Size = entry.Size
+		}
+		s.AddResource(r, h.readResource)
+	}
+	if !opts.DisableCompatTools {
+		h.registerTools(s)
+	}
 	return s, nil
 }
 
@@ -193,22 +214,36 @@ func (h *handler) telemetry(next mcp.MethodHandler) mcp.MethodHandler {
 		code := ErrorCode(err)
 		h.opts.Metrics.ObserveMCPRequest(label, code, elapsed)
 
-		var uri string
+		var uri, skillName string
+		var call *toolCall
 		switch p := req.GetParams().(type) {
 		case *SkillsGetParams:
 			uri = p.URI
 		case *mcp.ReadResourceParams:
 			uri = p.URI
+		case *mcp.CallToolParamsRaw:
+			call = newToolCall(p, res, err)
+			uri, skillName = call.uri, call.skillName
+			h.opts.Metrics.ObserveToolCall(call.tool, call.isError)
+		}
+		if skillName == "" {
+			skillName = skillNameFromURI(uri)
 		}
 		attrs := []slog.Attr{
 			slog.String("mcp_method", label),
 			slog.String("jsonrpc_error_code", code),
 			slog.Float64("duration_ms", float64(elapsed.Microseconds())/1000),
 		}
-		if uri != "" {
+		if call != nil {
 			attrs = append(attrs,
-				slog.String("skill_name", truncate(skillNameFromURI(uri))),
-				slog.String("skill_uri", truncate(uri)))
+				slog.String("tool_name", call.tool),
+				slog.Bool("tool_is_error", call.isError))
+		}
+		if skillName != "" {
+			attrs = append(attrs, slog.String("skill_name", truncate(skillName)))
+		}
+		if uri != "" {
+			attrs = append(attrs, slog.String("skill_uri", truncate(uri)))
 		}
 		level := slog.LevelInfo
 		if err != nil {
@@ -257,28 +292,40 @@ func (h *handler) skillsList(_ context.Context, _ *mcp.ServerSession, p *SkillsL
 	if p != nil {
 		cursor = p.Cursor
 	}
-	off, err := decodeCursor(cursor)
+	page, next, err := h.page(cursor)
 	if err != nil {
 		return nil, err
 	}
-	all := h.catalog.List()
 	res := &SkillsListResult{
 		ResultType: ResultTypeComplete,
-		Skills:     []WireSkill{},
+		Skills:     make([]WireSkill, 0, len(page)),
+		NextCursor: next,
 		TTLMs:      DefaultTTLMs,
 		CacheScope: CacheScopePublic,
 	}
-	if off >= len(all) {
-		return res, nil
-	}
-	end := min(off+h.opts.PageSize, len(all))
-	for _, s := range all[off:end] {
+	for _, s := range page {
 		res.Skills = append(res.Skills, toWire(s))
 	}
-	if end < len(all) {
-		res.NextCursor = EncodeCursor(end)
-	}
 	return res, nil
+}
+
+// page returns the skills of the page starting at cursor and the cursor of
+// the next page ("" when none remain).
+func (h *handler) page(cursor string) ([]skills.SkillEntry, string, error) {
+	off, err := decodeCursor(cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	all := h.catalog.List()
+	if off >= len(all) {
+		return nil, "", nil
+	}
+	end := min(off+h.opts.PageSize, len(all))
+	var next string
+	if end < len(all) {
+		next = EncodeCursor(end)
+	}
+	return all[off:end], next, nil
 }
 
 func (h *handler) skillsGet(_ context.Context, _ *mcp.ServerSession, p *SkillsGetParams) (*SkillsGetResult, error) {
@@ -309,11 +356,13 @@ func (h *handler) acquireLargeRead(ctx context.Context) (func(), error) {
 	return nil, &jsonrpc.Error{Code: CodeServerBusy, Message: "server busy"}
 }
 
-func (h *handler) readResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	uri := req.Params.URI
+// readFile reads uri, holding a large-read slot for files above
+// LargeReadThresholdBytes. Unknown URIs return skills.ErrNotFound; a saturated
+// semaphore returns a CodeServerBusy *jsonrpc.Error.
+func (h *handler) readFile(ctx context.Context, uri string) (*mcp.ResourceContents, error) {
 	entry, ok := h.catalog.ResourceByURI(uri)
 	if !ok {
-		return nil, mcp.ResourceNotFoundError(uri)
+		return nil, skills.ErrNotFound
 	}
 	if entry.Size > LargeReadThresholdBytes {
 		release, err := h.acquireLargeRead(ctx)
@@ -324,9 +373,6 @@ func (h *handler) readResource(ctx context.Context, req *mcp.ReadResourceRequest
 	}
 	data, err := h.catalog.ReadResource(uri)
 	if err != nil {
-		if errors.Is(err, skills.ErrNotFound) {
-			return nil, mcp.ResourceNotFoundError(uri)
-		}
 		return nil, err
 	}
 	c := &mcp.ResourceContents{URI: uri, MIMEType: entry.MIMEType}
@@ -334,6 +380,18 @@ func (h *handler) readResource(ctx context.Context, req *mcp.ReadResourceRequest
 		c.Text = string(data)
 	} else {
 		c.Blob = data
+	}
+	return c, nil
+}
+
+func (h *handler) readResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	uri := req.Params.URI
+	c, err := h.readFile(ctx, uri)
+	if err != nil {
+		if errors.Is(err, skills.ErrNotFound) {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		return nil, err
 	}
 	return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{c}}, nil
 }

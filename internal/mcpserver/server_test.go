@@ -92,14 +92,20 @@ func connect(t *testing.T, cat *skills.Catalog) *harness {
 // (2026-07-28 server/discover), older versions use the initialize handshake.
 func connectVersion(t *testing.T, cat *skills.Catalog, protocolVersion string) *harness {
 	t.Helper()
+	return connectOpts(t, cat, protocolVersion, Options{})
+}
+
+// connectOpts connects a client to a server built with opts (Version, Metrics
+// and Logger are set by the harness).
+func connectOpts(t *testing.T, cat *skills.Catalog, protocolVersion string, opts Options) *harness {
+	t.Helper()
 	ctx := context.Background()
 	logs := &bytes.Buffer{}
 	m := NewMetrics()
-	srv, err := New(cat, Options{
-		Version: "test",
-		Metrics: m,
-		Logger:  slog.New(slog.NewJSONHandler(&syncWriter{w: logs}, nil)),
-	})
+	opts.Version = "test"
+	opts.Metrics = m
+	opts.Logger = slog.New(slog.NewJSONHandler(&syncWriter{w: logs}, nil))
+	srv, err := New(cat, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,8 +209,19 @@ func TestResourcesListAndTemplates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rl.Resources) != 0 {
-		t.Fatalf("resources/list should be empty, got %d", len(rl.Resources))
+	// One entrypoint per healthy skill; the quarantined "broken" mount and
+	// supporting files are not listed.
+	if len(rl.Resources) != 1 {
+		t.Fatalf("resources/list = %d entries, want 1", len(rl.Resources))
+	}
+	r := rl.Resources[0]
+	if r.URI != "skill://skill-000/SKILL.md" || r.Name != "skill-000" || r.Description != "The skill-000 skill." ||
+		r.MIMEType != "text/markdown" || r.Size == 0 {
+		t.Fatalf("unexpected resource: %+v", r)
+	}
+	if rr, err := h.cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: r.URI}); err != nil ||
+		!strings.Contains(rr.Contents[0].Text, "name: skill-000") {
+		t.Fatalf("reading listed resource: %+v, %v", rr, err)
 	}
 	tl, err := h.cs.ListResourceTemplates(ctx, nil)
 	if err != nil {

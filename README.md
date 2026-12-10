@@ -227,11 +227,16 @@ kubectl get skillbindings -n platform-skills --field-selector spec.skillRef.name
 kubectl get skillcatalog data-engineering -n platform-skills -o yaml
 ```
 
-## Connecting Claude Code
+## Connecting MCP Clients
+
+Each catalog serves its skills two ways on the same `/mcp` endpoint:
+
+- **SEP-2640** (`io.modelcontextprotocol/skills`): `skills/list`, `skills/get`, and `resources/read` over `skill://` URIs, for clients that implement the extension.
+- **Compatibility tools**, for clients that only use core MCP primitives (for example T3 Code, which ignores servers without tools): `list_skills`, `get_skill` (by skill name), and `read_skill_file` (by `skill://` URI), all read-only, plus server `instructions` telling the model to use them. `resources/list` also lists each skill's `SKILL.md`. Disable the tools with `carton-server --compat-tools=false`. See [compat-tools.md](docs/designs/compat-tools.md).
 
 ### Local Development & Smoke Testing
 
-For local development and smoke testing only, forward the catalog `ClusterIP` `Service` (port `8080`) and register the endpoint in Claude Code:
+For local development and smoke testing only, forward the catalog `ClusterIP` `Service` (port `8080`) and register the endpoint in your MCP client as a Streamable HTTP server, for example in Claude Code:
 
 ```bash
 kubectl port-forward -n platform-skills svc/data-engineering 8080:8080
@@ -290,6 +295,7 @@ spec:
 - `carton_skills_loaded`: number of healthy indexed skills in the pod catalog
 - `carton_skills_quarantined{reason}`: quarantined directories grouped by bounded reason (`invalid_skill`, `limit_exceeded`, `name_collision`, `io_error`)
 - `mcp_requests_total{mcp_method, jsonrpc_error_code}` & `mcp_request_duration_seconds{mcp_method}`: allowlisted protocol counters and latency histograms
+- `mcp_tool_calls_total{tool, is_error}`: compatibility tool calls (`list_skills`, `get_skill`, `read_skill_file`, else `unknown`); tool errors are successful JSON-RPC calls, so they show up here rather than in `jsonrpc_error_code`
 - `http_response_bytes`: wire response size histogram (`1 KiB`–`32 MiB`)
 - Standard `controller-runtime` workqueue depth, reconcile duration, and error metrics on `carton-operator`
 

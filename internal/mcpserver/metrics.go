@@ -17,6 +17,7 @@ limitations under the License.
 package mcpserver
 
 import (
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -32,6 +33,7 @@ type Metrics struct {
 	httpResponseBytes prometheus.Histogram
 	skillsLoaded      prometheus.Gauge
 	skillsQuarantined *prometheus.GaugeVec
+	toolCalls         *prometheus.CounterVec
 }
 
 // NewMetrics creates and registers all metrics on a dedicated registry.
@@ -60,9 +62,13 @@ func NewMetrics() *Metrics {
 			Name: "carton_skills_quarantined",
 			Help: "Number of quarantined skill directories, by coarse reason.",
 		}, []string{"reason"}),
+		toolCalls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "mcp_tool_calls_total",
+			Help: "MCP tool calls, by tool and whether the call ended in an error.",
+		}, []string{"tool", "is_error"}),
 	}
 	m.registry.MustRegister(m.requestsTotal, m.requestDuration, m.httpResponseBytes,
-		m.skillsLoaded, m.skillsQuarantined)
+		m.skillsLoaded, m.skillsQuarantined, m.toolCalls)
 	m.SetSkillsCounts(0, nil)
 	return m
 }
@@ -74,6 +80,11 @@ func (m *Metrics) Registry() *prometheus.Registry { return m.registry }
 func (m *Metrics) ObserveMCPRequest(method, errCode string, duration time.Duration) {
 	m.requestsTotal.WithLabelValues(method, errCode).Inc()
 	m.requestDuration.WithLabelValues(method).Observe(duration.Seconds())
+}
+
+// ObserveToolCall records one tools/call; tool must already be clamped.
+func (m *Metrics) ObserveToolCall(tool string, isError bool) {
+	m.toolCalls.WithLabelValues(tool, strconv.FormatBool(isError)).Inc()
 }
 
 // ObserveHTTPResponseBytes records the size of one HTTP response body.

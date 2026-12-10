@@ -10,6 +10,7 @@
   - `--admin-addr` (`string`, default `":9090"`): Admin listen address for `/healthz`, `/readyz`, and `/metrics` (`[main.go:--admin-addr]`).
   - `--max-in-flight` (`int`, default `httpserver.DefaultMaxInFlight`): Maximum concurrent MCP HTTP requests (`[main.go:--max-in-flight]`).
   - `--max-concurrent-large-reads` (`int`, default `2`): Maximum concurrent reads of files larger than 256 KiB (`[main.go:--max-concurrent-large-reads]`).
+  - `--compat-tools` (`bool`, default `true`): Expose the `list_skills`, `get_skill`, and `read_skill_file` tools and server `instructions` for MCP clients without SEP-2640 support; `false` disables them (`[main.go:--compat-tools]`).
   - `--log-level` (`string`, default `"info"`): Structured log level (`debug`, `info`, `warn`, or `error`) (`[main.go:--log-level]`).
 - **`validate` subcommand** (`carton-server validate [flags]`, handled by `runValidate` in `main.go`):
   - `--skills-dir` (`string`, default `"/skills"`): Directory to index (`[main.go:runValidate]`).
